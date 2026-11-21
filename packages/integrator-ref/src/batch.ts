@@ -45,6 +45,7 @@ import { reclaimResolvingResolutions } from "./reclaim-resolutions.js";
 import { createPhaseRecorder, type PhaseSpans } from "./phase-recorder.js";
 import type { LaneHealthState } from "./heartbeat.js";
 import type { RejectedTipLedger } from "./rejected-tips.js";
+import { postFlakeRetries } from "./flake-retries.js";
 
 const LOG_EXCERPT_CAP = 4096;
 
@@ -1609,6 +1610,17 @@ export async function landMember(
 
   // Successful land. No re-verify — the verified tree IS what we pushed.
   const attemptId = member.attemptId;
+  // A land that needed a ledgered flake retry is never silent (the
+  // single-repo twin of group-integration's post; same log as logUrlFor).
+  if (attemptId && member.request.taskId) {
+    await postFlakeRetries(
+      deps.pmClient,
+      deps.logger,
+      [member.request.taskId],
+      [path.join(worktree.logsDir, `${attemptId}.log`)],
+      { requestId: member.request.id },
+    );
+  }
   if (attemptId) {
     await pmTerminalWrite(deps, "completeAttempt", member.request.id, () =>
       deps.pmClient.completeAttempt(attemptId, {

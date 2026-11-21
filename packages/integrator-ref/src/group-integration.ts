@@ -50,8 +50,8 @@ import {
   type AssembleGroupDeps,
 } from "./group-assembly.js";
 import type { MainGitlinkVerdict } from "./git-ops.js";
-import { readFile } from "node:fs/promises";
-import { categorize, declaredVerdict, failureExcerpt, flakeRetryRecords } from "./categorize.js";
+import { categorize, declaredVerdict, failureExcerpt } from "./categorize.js";
+import { postFlakeRetries } from "./flake-retries.js";
 import {
   isRecordableRejection,
   tipKey,
@@ -1713,38 +1713,14 @@ export async function runGroupIntegration(
   // Do NOT release worktrees (Step 11 lands from them). Do NOT complete the
   // attempts as passed (Step 11 completes with the treeSha on land).
   //
-  // A pass that needed a verifier's ledgered flake retry is a pass, never a
-  // silent one: each `verify-flake-retry:` line is posted on the members'
-  // tasks. Read from the LOG FILE: the rows print mid-log, where the bounded
-  // capture elides. Best-effort: a failed read or post never blocks the land.
-  const retries: string[] = [];
-  for (const res of [resI, resO]) {
-    if (!res.logPath) continue;
-    try {
-      retries.push(...flakeRetryRecords(await readFile(res.logPath, "utf8")));
-    } catch (err) {
-      logger.warn(
-        { groupId: group.id, err: errMessage(err) },
-        "reading the log for flake retries failed (non-fatal)",
-      );
-    }
-  }
-  if (retries.length > 0) {
-    for (const taskId of group.members.map((m) => m.taskId).filter((t): t is string => t != null)) {
-      try {
-        await pmClient.postTaskComment(taskId, {
-          body: `Merge group verify passed after ${retries.length} recorded flake retr${retries.length === 1 ? "y" : "ies"}:\n${retries.join("\n")}`,
-          metadata: { groupId: group.id, flakeRetries: retries },
-        });
-      } catch (err) {
-        logger.warn(
-          { groupId: group.id, taskId, err: errMessage(err) },
-          "flake-retry comment post failed (non-fatal)",
-        );
-      }
-    }
-    logger.info({ groupId: group.id, retries }, "group verify passed with recorded flake retries");
-  }
+  // A pass that needed a ledgered flake retry says so on the members' tasks.
+  await postFlakeRetries(
+    pmClient,
+    logger,
+    group.members.map((m) => m.taskId).filter((t): t is string => t != null),
+    [resI.logPath, resO.logPath].filter((p): p is string => Boolean(p)),
+    { groupId: group.id },
+  );
   logger.info(
     { groupId: group.id, Ri: asm.Ri, Ro: asm.Ro },
     "group assembled verify passed; ready to land",
