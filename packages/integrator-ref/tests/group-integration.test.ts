@@ -862,6 +862,47 @@ describe.skipIf(!GIT_AVAILABLE)("runGroupIntegration (real two-repo)", () => {
     if (o) outerPool.release(o);
   }, 30_000);
 
+  // ── 3b. an INFRA verdict stops the sibling; a DEFECT verdict does not ──
+  const failWith = (fields: string): string =>
+    `node -e "console.log('verify-verdict: FAIL ${fields}phase setup: NETSDK1018 GitInfo'); process.exit(1)"`;
+
+  it("an outer INFRA verdict stops the inner verify: inner cancelled, outer failed with its verdict", async () => {
+    const state = makeGroupState({
+      inner: { verifyCmd: `node -e "setTimeout(() => {}, 25000)"` },
+      outer: { verifyCmd: failWith("kind=infra ") },
+    });
+    const started = Date.now();
+    const outcome = await runGroupIntegration(
+      { id: "grp-3b", members: state.group.members },
+      depsFor(state),
+    );
+    expect(outcome.kind).toBe("rejected");
+    // The 25 s inner verify was stopped, not waited out.
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(state.calls.filter((c) => c === "completeAttempt:failed")).toHaveLength(1);
+    expect(state.calls).toContain("completeAttempt:cancelled");
+    expect(state.rejectPayload?.reason).toBe(
+      "assembled verify failed: outer phase setup: NETSDK1018 GitInfo",
+    );
+  }, 40_000);
+
+  it("a DEFECT verdict leaves the sibling to settle on its own merits (the both-settle rule)", async () => {
+    const state = makeGroupState({
+      inner: { verifyCmd: `node -e "setTimeout(() => {}, 4000)"` },
+      outer: { verifyCmd: failWith("") },
+    });
+    const started = Date.now();
+    const outcome = await runGroupIntegration(
+      { id: "grp-3c", members: state.group.members },
+      depsFor(state),
+    );
+    expect(outcome.kind).toBe("rejected");
+    expect(Date.now() - started).toBeGreaterThanOrEqual(4000);
+    expect(state.rejectPayload?.reason).toBe(
+      "assembled verify failed: outer phase setup: NETSDK1018 GitInfo",
+    );
+  }, 40_000);
+
   // ── 4. concurrent verify overlap ──
   it("concurrent verify overlap: inner + outer verify windows intersect (AND runs them in parallel)", async () => {
     const state = makeGroupState({

@@ -12,6 +12,22 @@ release line, so a client can cite a single version for the system they run.
 
 ### Changed
 
+- **integrator: a rejection quotes the verifier's own verdict, read from the log's TAIL.** The
+  in-memory verify capture kept only the first 1 MiB of each stream, and a verdict prints last:
+  524 of 1,211 recorded game_one logs exceed it, so `categorize` read their head. The capture now
+  keeps head + tail (`capture.ts`, middle elided and counted). A verifier line
+  `verify-verdict: FAIL [category=<c>] [kind=defect|infra] <reason>` (last wins) is the reason
+  verbatim over every signature arm; a verifier that never prints it is categorized as before.
+  Signature fixes from the same replay: Catch2's green `| 0 failed` no longer reads as a failure;
+  a PowerShell error record reports the message above its trailer, not `[Write-Error]`; a line
+  reporting success (`PASSED`, `... ok`, `0 failed`) is never the reason; unittest's
+  `FAILED (failures=N)` names its `FAIL: test_x (...)` line.
+- **integrator: an INFRA verdict stops the group's sibling verify.** A repo whose verify ends with
+  `verify-verdict: FAIL kind=infra ...` dooms the group whatever the sibling finds; the sibling is
+  now stopped and completed `cancelled` instead of waited out (an outer NETSDK1018 died in 5 min
+  and its group was rejected 2 h later on the inner verify's schedule). A defect verdict keeps the
+  both-settle rule.
+
 - **server: no merge group of any form without `linked_repos` (C4-P3b).** Creating a group by
   `members[]`, `member_request_ids[]`, `synthesize_outer` or `synthesize_inner` on a project whose
   `settings.integrator.linked_repos` is absent or empty is now 400 `GROUPS_REQUIRE_LINKED_REPOS`

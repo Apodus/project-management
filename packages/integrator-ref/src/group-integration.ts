@@ -50,7 +50,7 @@ import {
   type AssembleGroupDeps,
 } from "./group-assembly.js";
 import type { MainGitlinkVerdict } from "./git-ops.js";
-import { categorize, failureExcerpt } from "./categorize.js";
+import { categorize, declaredVerdict, failureExcerpt } from "./categorize.js";
 // Campaign 2026-08-15 §S1: the group lane is a second CALLER of the 2026-08-04
 // kill seam's helpers, never a second copy of them.
 import { isTerminalForUs, maybeOpenResolution, watcherTickMs, type BatchDeps } from "./batch.js";
@@ -1441,11 +1441,36 @@ export async function runGroupIntegration(
     stallMs: deps.verifyStallMs ?? 0,
   });
 
+  // An INFRA failure (the verifier's `verify-verdict: FAIL kind=infra ...`) dooms
+  // the group whatever the sibling finds, and the sibling's verify is often the
+  // long one (2026-11-08: an outer NETSDK1018 died in 5 min and the group was
+  // rejected 2 h later, on its inner verify's schedule), so it stops the
+  // sibling. A DEFECT does not: each attempt is still owed its own truthful
+  // outcome (the both-settle rule above), and the stopped sibling is completed
+  // `cancelled`, never `failed`.
+  const cut = { by: null as "inner" | "outer" | null };
+  const cutSiblingOnInfra =
+    (label: "inner" | "outer") =>
+    (r: PipelineResult): PipelineResult => {
+      if (r.outcome !== "fail" || cut.by !== null || abortState.reason !== null) return r;
+      const v = (r.failingStep ?? r.steps[0])?.verify;
+      const verdict = v ? declaredVerdict(`${v.stdout}\n${v.stderr}`) : null;
+      if (verdict?.kind === "infra") {
+        cut.by = label;
+        logger.warn(
+          { groupId: group.id, repo: label, reason: verdict.reason },
+          "infra failure: stopping the sibling repo's verify",
+        );
+        verifyAbort.abort();
+      }
+      return r;
+    };
+
   let pipeI: PipelineResult;
   let pipeO: PipelineResult;
   try {
     [pipeI, pipeO] = await Promise.all([
-      runInnerPipeline(),
+      runInnerPipeline().then(cutSiblingOnInfra("inner")),
       runPipeline(outerSteps, {
         gitOps: asm.outerGitOps,
         cwd: asm.outerWt.path,
@@ -1458,7 +1483,7 @@ export async function runGroupIntegration(
         attemptId: outerAttempt.id,
         cache: outerCache,
         logger: deps.logger,
-      }),
+      }).then(cutSiblingOnInfra("outer")),
     ]);
   } finally {
     // A bare clearInterval that cannot throw; nothing downstream may skip it.
@@ -1587,12 +1612,13 @@ export async function runGroupIntegration(
       }
     };
 
-    if (!innerPass) {
+    // A sibling stopped by an infra cut produced no verdict of its own.
+    if (!innerPass && cut.by !== "outer") {
       await completeFailing("inner", innerAttempt.id, resI, innerStepResults);
     } else {
       await pmClient.completeAttempt(innerAttempt.id, { status: "cancelled" });
     }
-    if (!outerPass) {
+    if (!outerPass && cut.by !== "inner") {
       await completeFailing("outer", outerAttempt.id, resO, outerStepResults);
     } else {
       await pmClient.completeAttempt(outerAttempt.id, { status: "cancelled" });
