@@ -4,6 +4,7 @@ import { copyFile, mkdir, open, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { SimpleGit } from "simple-git";
+import { createHeadTailCapture } from "./capture.js";
 import { killTree } from "./kill-tree.js";
 import type { Logger } from "./logger.js";
 import { sweepUndeclaredNestedRepos } from "./nested-repo-sweep.js";
@@ -412,11 +413,10 @@ export interface GitOps {
   ): Promise<void>;
   runVerify(command: string, timeoutMs: number, opts: RunVerifyOptions): Promise<VerifyResult>;
   /**
-   * Read the LAST `maxBytes` of a verify log. `runVerify` caps the stdout/stderr
-   * it keeps in memory at the FIRST N bytes, so the in-memory capture cannot
-   * answer "did this run reach its own end" for any verify longer than the cap
-   * -- and a 14,000-line verify is much longer. The log file is the only place
-   * the tail exists. Missing/unreadable file resolves to "" (never throws): a
+   * Read the LAST `maxBytes` of a verify log. `runVerify` keeps a bounded head +
+   * tail of EACH stream in memory (capture.ts, middle elided), which is not the
+   * interleaved log, so it cannot prove "this run reached its own end". The log
+   * file is the only complete record. Missing/unreadable file resolves to "" (never throws): a
    * sentinel that cannot be found is a FAIL, decided by the caller, not an
    * exception thrown from inside the grader.
    */
@@ -588,7 +588,7 @@ export interface ClassifyOuterGitlinkArgs {
 }
 
 export interface GitOpsOptions {
-  /** Max bytes captured into the in-memory stdout/stderr buffers. */
+  /** Max chars kept per in-memory stdout/stderr capture: half head, half tail (capture.ts). */
   maxBufferBytes?: number;
   /**
    * The git remote name (e.g. "origin") a BARE branch ref is resolved against
@@ -1516,8 +1516,8 @@ export function createGitOps(git: SimpleGit, opts: GitOpsOptions = {}): GitOps {
       });
       if (child.pid !== undefined) runOpts.onSpawn?.(child.pid);
 
-      let stdoutBuf = "";
-      let stderrBuf = "";
+      const stdoutBuf = createHeadTailCapture(maxBuffer);
+      const stderrBuf = createHeadTailCapture(maxBuffer);
       let timedOut = false;
       let spawnError: string | undefined;
       let settled = false;
@@ -1538,12 +1538,6 @@ export function createGitOps(git: SimpleGit, opts: GitOpsOptions = {}): GitOps {
         }
       }
 
-      const appendCapped = (current: string, chunk: string): string => {
-        if (current.length >= maxBuffer) return current;
-        const room = maxBuffer - current.length;
-        return current + (chunk.length > room ? chunk.slice(0, room) : chunk);
-      };
-
       // Campaign 2026-08-04 §P2. Stamped at spawn so a build that never prints
       // ANYTHING is measured from when it started, not from epoch 0 (which
       // would read as "silent since 1970" and kill it on the first tick).
@@ -1557,13 +1551,13 @@ export function createGitOps(git: SimpleGit, opts: GitOpsOptions = {}): GitOps {
         const s = d.toString();
         markAlive();
         logStream.write(s);
-        stdoutBuf = appendCapped(stdoutBuf, s);
+        stdoutBuf.append(s);
       });
       child.stderr?.on("data", (d: Buffer) => {
         const s = d.toString();
         markAlive();
         logStream.write(s);
-        stderrBuf = appendCapped(stderrBuf, s);
+        stderrBuf.append(s);
       });
 
       const timeout = setTimeout(() => {
@@ -1591,8 +1585,8 @@ export function createGitOps(git: SimpleGit, opts: GitOpsOptions = {}): GitOps {
           resolve({
             exitCode,
             signal: exitSignal,
-            stdout: stdoutBuf,
-            stderr: stderrBuf,
+            stdout: stdoutBuf.text(),
+            stderr: stderrBuf.text(),
             durationMs: Date.now() - start,
             timedOut,
             spawnError,
@@ -1609,7 +1603,7 @@ export function createGitOps(git: SimpleGit, opts: GitOpsOptions = {}): GitOps {
         // an `error` arriving after a partial `exit` does not overwrite/double.
         const s = errText(err);
         logStream.write(s);
-        stderrBuf = appendCapped(stderrBuf, s);
+        stderrBuf.append(s);
         if (!settled) spawnError = s;
         finish(127, null);
       });

@@ -330,3 +330,106 @@ describe("failureExcerpt", () => {
     expect(failureExcerpt("just stdout", "", 4096)).toBe("just stdout");
   });
 });
+
+// 2026-11-21 replay of game_one's recorded rejections (D:\pm-integrator\logs):
+// the shapes whose reason quoted the wrong line.
+describe("categorize — verifier-declared verdict", () => {
+  const NOISE = [
+    "test cases: 3 | 3 passed | 0 failed (process per case)",
+    "FAILED (failures=1)",
+    "error C2065: 'x': undeclared identifier",
+    "    + CategoryInfo          : NotSpecified: (:) [Write-Error], WriteErrorException",
+  ].join("\n");
+
+  it("the LAST verdict line is the reason, verbatim, over every signature arm", () => {
+    const stdout = [
+      "verify-verdict: FAIL phase setup: superseded",
+      NOISE,
+      "verify-verdict: FAIL category=test_failed phase native-tests: test row TestRender exit 2",
+    ].join("\n");
+    const r = categorize(input({ exitCode: 1, stdout }));
+    expect(r.reason).toBe("phase native-tests: test row TestRender exit 2");
+    expect(r.category).toBe("test_failed");
+  });
+
+  it("an undeclared or unknown category keeps the inferred one", () => {
+    const a = categorize(
+      input({ exitCode: 1, stdout: `${NOISE}\nverify-verdict: FAIL phase builds: x` }),
+    );
+    expect(a.category).toBe("build_failed");
+    expect(a.reason).toBe("phase builds: x");
+    const b = categorize(
+      input({ exitCode: 1, stdout: "verify-verdict: FAIL category=bogus phase p: y" }),
+    );
+    expect(b.category).toBe("other");
+    expect(b.reason).toBe("phase p: y");
+  });
+
+  it("a timeout is still a timeout whatever the log declared", () => {
+    const r = categorize(
+      input({ exitCode: 1, timedOut: true, stdout: "verify-verdict: FAIL phase p: z" }),
+    );
+    expect(r.category).toBe("verify_timeout");
+  });
+
+  it("without a verdict line the categorization is the inferred one", () => {
+    const stdout = "fork_map --check: FAILED";
+    expect(categorize(input({ exitCode: 1, stdout }))).toEqual({
+      category: "other",
+      reason: "verify failed with exit code 1: fork_map --check: FAILED",
+      failedFiles: [],
+    });
+  });
+});
+
+describe("categorize — recorded noise shapes", () => {
+  it("a GREEN process-per-case summary (`| 0 failed`) is not a Catch2 failure", () => {
+    const stdout =
+      "test cases: 3 | 3 passed | 0 failed (process per case)\nengine-root-literals: FAILED (1 findings)";
+    const r = categorize(input({ exitCode: 1, stdout }));
+    expect(r.category).toBe("other");
+    expect(r.reason).toBe(
+      "verify failed with exit code 1: engine-root-literals: FAILED (1 findings)",
+    );
+  });
+
+  it("a Write-Error record reports the message above its trailer", () => {
+    const stdout = [
+      "D:\\i\\tools\\run_verify_tests.ps1 : Verifier test failure(s): TestRender",
+      "At D:\\i\\tools\\run_verify_tests.ps1:1789 char:5",
+      '+     Write-Error ("Verifier test failure(s): {0}" -f ($detail -join \', ...',
+      "+     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~",
+      "    + CategoryInfo          : NotSpecified: (:) [Write-Error], WriteErrorException",
+      "    + FullyQualifiedErrorId : Microsoft.PowerShell.Commands.WriteErrorException,run_verify_tests.ps1",
+    ].join("\n");
+    expect(categorize(input({ exitCode: 1, stdout })).reason).toBe(
+      "verify failed with exit code 1: D:\\i\\tools\\run_verify_tests.ps1 : Verifier test failure(s): TestRender",
+    );
+  });
+
+  it("a line reporting success is never the reason", () => {
+    const stdout = [
+      "check_synth_status: drift in row 3",
+      "pm-verify: Piano Quest startup gate PASSED - 49 self-checks, 0 failed",
+      "live-midi shader prerequisite lock cleanup passed for success and failure",
+      "The reader's half of the contract, pinned so the fix cannot be undone ... ok",
+      'ok   [FULL - the shape that failed] "pianoquest" -> 20 suites',
+    ].join("\n");
+    expect(lastMeaningfulErrorLine(`fatal: the real failure\n${stdout}`)).toBe(
+      "fatal: the real failure",
+    );
+  });
+
+  it("unittest names the failing test, not only its summary", () => {
+    const stdout = [
+      "FAIL: test_tool_stamp (tools.pianoquest.test_midi_pipeline.ProvenanceAndBuildTests.test_tool_stamp)",
+      "----------------------------------------------------------------------",
+      "FAILED (failures=1)",
+    ].join("\n");
+    const r = categorize(input({ exitCode: 1, stdout }));
+    expect(r.category).toBe("test_failed");
+    expect(r.reason).toBe(
+      "FAILED (failures=1) — FAIL: test_tool_stamp (tools.pianoquest.test_midi_pipeline.ProvenanceAndBuildTests.test_tool_stamp)",
+    );
+  });
+});

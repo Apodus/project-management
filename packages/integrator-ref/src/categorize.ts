@@ -1,4 +1,4 @@
-import type { MergeRejectCategory } from "@pm/shared";
+import { MERGE_REJECT_CATEGORIES, type MergeRejectCategory } from "@pm/shared";
 
 export interface CategorizeInput {
   exitCode: number;
@@ -63,7 +63,15 @@ export function lastMeaningfulErrorLine(text: string): string {
 
   let chatterFallback = "";
   for (let i = lines.length - 1; i >= 0; i--) {
-    if (!ERRISH_LINE.test(lines[i])) continue;
+    if (!ERRISH_LINE.test(lines[i]) || reportsSuccess(lines[i])) continue;
+    if (isPowerShellErrorRecordLine(lines[i])) {
+      // The record's own lines carry the word "Error" (`[Write-Error]`,
+      // `WriteErrorException`) and no cause; the message is the line ABOVE it.
+      let j = i;
+      while (j >= 0 && isPowerShellErrorRecordLine(lines[j])) j--;
+      if (j >= 0) return lines[j].slice(0, 500);
+      continue;
+    }
     if ((repeats.get(lines[i]) ?? 0) >= CHATTER_MIN_REPEATS) {
       chatterFallback ||= lines[i];
       continue;
@@ -71,6 +79,34 @@ export function lastMeaningfulErrorLine(text: string): string {
     return lines[i].slice(0, 500);
   }
   return (chatterFallback || lines[lines.length - 1]).slice(0, 500);
+}
+
+/**
+ * A line that REPORTS SUCCESS while containing a failure word: `0 failed`,
+ * `startup gate PASSED - ... 0 failed`, unittest's `... ok`, `cleanup passed for
+ * success and failure`. Green runs print these by construction, so they say
+ * nothing about why THIS run failed (2026-11-21 replay of the recorded game_one
+ * rejections quoted such lines). A line that also names a non-zero failure
+ * count, or an upper-case FAIL verdict, is not a success report.
+ */
+function reportsSuccess(line: string): boolean {
+  if (/\bFAIL(?:ED|S|URE)?\b/.test(line)) return false;
+  if (/\b[1-9]\d*\s+(?:failed|failures?|errors?)\b/i.test(line)) return false;
+  return (
+    /\b(?:PASS(?:ED)?|[Pp]ass(?:ed)?|succeeded)\b/.test(line) ||
+    /^ok\b/i.test(line) ||
+    /\.\.\.\s*ok$/i.test(line) ||
+    /(?:^|\|)\s*0 failed\b/.test(line)
+  );
+}
+
+/**
+ * A Windows PowerShell error-record trailer line: `At C:\x.ps1:12 char:5`, the
+ * `+ ~~~` caret line, the echoed statement, `+ CategoryInfo ...`,
+ * `+ FullyQualifiedErrorId ...`. For `Write-Error` these hold no message at all.
+ */
+function isPowerShellErrorRecordLine(line: string): boolean {
+  return /^\+\s/.test(line) || /^At .*:\d+ char:\d+$/.test(line);
 }
 
 /**
@@ -147,9 +183,11 @@ const CXX_BUILD_ERROR =
  * and game_one's verify has three of them. Catch2 scores those as PASSES and
  * says so — `3 failed as expected` — which the negative lookahead keeps out. A
  * mixed summary (`| 1 failed | 2 failed as expected`) still matches on the real
- * term.
+ * term. The count is non-zero by construction: a process-per-case runner's
+ * GREEN summary prints `| 0 failed`, which `\d+` matched (2026-11-21: three
+ * game_one rejections were reported as "3 | 3 passed | 0 failed").
  */
-const CATCH2_REAL_FAILURE = /^test cases:[^\n]*?\|\s*\d+ failed(?! as expected)/m;
+const CATCH2_REAL_FAILURE = /^test cases:[^\n]*?\|\s*[1-9]\d* failed(?! as expected)/m;
 const CATCH2_SUMMARY_LINE = /^test cases:[^\n]*$/gm;
 /** `file.cpp(307): FAILED:` (MSVC) or `file.cpp:307: FAILED:` (POSIX). */
 const CATCH2_FAILED_ASSERTION = /^(.+?)(?:\((\d+)\)|:(\d+)): FAILED:\s*\n\s*([^\n]*)/gm;
@@ -215,13 +253,76 @@ function parseCxxFailedFiles(text: string): string[] {
   return [...out];
 }
 
+/**
+ * A verifier-DECLARED failure:
+ * `verify-verdict: FAIL [category=<c>] [kind=defect|infra] <reason>`.
+ *
+ * Only the verifier knows which of its checks failed; every signature arm below
+ * is a guess made from text, and over a 14,000-line log a guess quotes noise (the
+ * 2026-11-21 replay of game_one's recorded rejections: `[Write-Error]` trailers,
+ * a negative control's `--record needs a reason` usage line, green `0 failed`
+ * summaries). A verifier that prints this line names its own failing check and
+ * the reason is that text, verbatim. The LAST such line wins (a verifier may
+ * refine its verdict); a declared category is used only when it is a known
+ * category, else the inferred one stands. A verifier that never prints the line
+ * is categorized exactly as before.
+ *
+ * `kind=infra` says the failure is the HOST's, not the change's (a known
+ * toolchain/environment signature the verifier matched from its own ledger):
+ * a group then stops its sibling repo's verify instead of waiting it out
+ * (2026-11-08: an outer NETSDK1018 died in 5 min and the group sat 2 h on its
+ * inner verify before rejecting), and an unchanged resubmission is not refused.
+ */
+const VERDICT_LINE = /^verify-verdict: FAIL((?: [a-z]+=[a-z_]+)*) +(\S[^\r\n]*)/gm;
+
+export type VerdictKind = "defect" | "infra";
+
+export interface DeclaredVerdict {
+  category?: MergeRejectCategory;
+  kind: VerdictKind;
+  reason: string;
+}
+
+export function declaredVerdict(text: string): DeclaredVerdict | null {
+  const all = [...text.matchAll(VERDICT_LINE)];
+  const last = all[all.length - 1];
+  if (!last) return null;
+  const fields = new Map(
+    last[1]
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((kv) => kv.split("=") as [string, string]),
+  );
+  const declared = fields.get("category");
+  const category =
+    declared && (MERGE_REJECT_CATEGORIES as readonly string[]).includes(declared)
+      ? (declared as MergeRejectCategory)
+      : undefined;
+  const kind: VerdictKind = fields.get("kind") === "infra" ? "infra" : "defect";
+  return { category, kind, reason: last[2].trim().slice(0, 500) };
+}
+
 export function categorize(input: CategorizeInput): CategorizeResult {
-  const { exitCode, signal, stdout, stderr, timedOut } = input;
-  const combined = `${stdout}\n${stderr}`;
+  const { exitCode, signal, timedOut } = input;
 
   if (timedOut || exitCode === 124 || signal === "SIGTERM" || signal === "SIGKILL") {
     return { category: "verify_timeout", reason: "verify timed out", failedFiles: [] };
   }
+
+  const inferred = inferFromSignatures(input);
+  const verdict = declaredVerdict(`${input.stdout}\n${input.stderr}`);
+  if (!verdict) return inferred;
+  return {
+    category: verdict.category ?? inferred.category,
+    reason: verdict.reason,
+    failedFiles: inferred.failedFiles,
+  };
+}
+
+function inferFromSignatures(input: CategorizeInput): CategorizeResult {
+  const { exitCode, stdout, stderr } = input;
+  const combined = `${stdout}\n${stderr}`;
 
   if (
     /error\[E\d{2,4}\]/.test(combined) ||
@@ -268,7 +369,15 @@ export function categorize(input: CategorizeInput): CategorizeResult {
   if (/FAILED \(failures=/.test(combined) || /=+ FAILURES =+/.test(combined)) {
     return {
       category: "test_failed",
-      reason: firstLineMatching(combined, /FAILED[^\n]*|=+ FAILURES =+[^\n]*/) || "tests failed",
+      // unittest names the failing test on its own `FAIL: test_x (mod.Class)` /
+      // `ERROR: ...` line; the bare `FAILED (failures=1)` summary names nothing.
+      reason:
+        [
+          firstLineMatching(combined, /FAILED \(failures=[^\n]*|=+ FAILURES =+[^\n]*/),
+          firstLineMatching(combined, /^(?:FAIL|ERROR): \S+ \([^)\n]*\)[^\n]*/m),
+        ]
+          .filter(Boolean)
+          .join(" — ") || "tests failed",
       failedFiles: parsePytestFailedFiles(combined),
     };
   }
