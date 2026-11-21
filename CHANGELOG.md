@@ -27,6 +27,13 @@ release line, so a client can cite a single version for the system they run.
   now stopped and completed `cancelled` instead of waited out (an outer NETSDK1018 died in 5 min
   and its group was rejected 2 h later on the inner verify's schedule). A defect verdict keeps the
   both-settle rule.
+- **integrator: an unchanged resubmission of defect-rejected tips is refused with the previous
+  reason.** The members' resolved tip SHAs of a group rejected on a defect (build/test/lint/other,
+  not `kind=infra`, not a timeout, stall, cancellation or conflict) are recorded in
+  `<worktreeRoot>/rejected-tips.json`; the same tips resubmitted are rejected `policy` from forming,
+  before assembly. A new commit (an empty one is enough) is a new submission.
+- **integrator: a pass that needed a verifier's recorded flake retry says so.** Every
+  `verify-flake-retry: ...` line in a passing group's verify logs is posted on the members' tasks.
 
 - **server: no merge group of any form without `linked_repos` (C4-P3b).** Creating a group by
   `members[]`, `member_request_ids[]`, `synthesize_outer` or `synthesize_inner` on a project whose

@@ -31,6 +31,7 @@ import {
   type GroupIntegrationDeps,
   type RepoLane,
 } from "../src/group-integration.js";
+import type { RejectedTip, RejectedTipLedger } from "../src/rejected-tips.js";
 import {
   assemblyResolutionEligibility,
   type GroupAssemblyReason,
@@ -901,6 +902,81 @@ describe.skipIf(!GIT_AVAILABLE)("runGroupIntegration (real two-repo)", () => {
     expect(state.rejectPayload?.reason).toBe(
       "assembled verify failed: outer phase setup: NETSDK1018 GitInfo",
     );
+  }, 40_000);
+
+  // ── 3d. an unchanged resubmission of defect-rejected tips is refused ──
+  function memoryLedger(): RejectedTipLedger & { keys: () => string[] } {
+    const m = new Map<string, RejectedTip>();
+    return {
+      lookup: (k) => m.get(k),
+      record: async (k, e) => void m.set(k, e),
+      keys: () => [...m.keys()],
+    };
+  }
+
+  it("a DEFECT rejection records the tips; the same tips resubmitted are refused before assembly", async () => {
+    const ledger = memoryLedger();
+    const first = makeGroupState({
+      inner: { verifyCmd: "echo inner-ok" },
+      outer: { verifyCmd: "exit 1" },
+    });
+    const r1 = await runGroupIntegration(
+      { id: "grp-3d1", members: first.group.members },
+      depsFor(first, { rejectedTips: ledger }),
+    );
+    expect(r1.kind).toBe("rejected");
+    expect(ledger.keys()).toEqual([`${innerFeatureSha}:${outerFeatureSha}`]);
+
+    // Fresh request ids, same commits: the resubmission of an unchanged tip.
+    const again = makeGroupState({
+      inner: { id: "req-inner-2", verifyCmd: "echo inner-ok" },
+      outer: { id: "req-outer-2", verifyCmd: "echo outer-ok" },
+    });
+    const r2 = await runGroupIntegration(
+      { id: "grp-3d2", members: again.group.members },
+      depsFor(again, { rejectedTips: ledger }),
+    );
+    expect(r2.kind).toBe("rejected");
+    expect(again.rejectPayload?.category).toBe("policy");
+    expect(again.rejectPayload?.reason).toMatch(
+      /^unchanged resubmission: .* \(group grp-3d1\) as: assembled verify failed: outer/,
+    );
+    // Refused from FORMING: nothing picked up, nothing verified.
+    expect(again.calls).not.toContain("markGroupIntegrating");
+    expect(again.calls.some((c) => c.startsWith("startAttempt"))).toBe(false);
+  }, 40_000);
+
+  it("a PASS that needed a recorded flake retry says so on the members' tasks", async () => {
+    const retryLine =
+      'verify-flake-retry: row=TestX ledger=lms-witness retry=passed first-run-cases=\\"c\\"';
+    const state = makeGroupState({
+      inner: { verifyCmd: "echo inner-ok" },
+      outer: { taskId: "task-outer", verifyCmd: `node -e "console.log('${retryLine}')"` },
+    });
+    const outcome = await runGroupIntegration(
+      { id: "grp-3f", members: state.group.members },
+      depsFor(state),
+    );
+    expect(outcome.kind).toBe("ready_to_land");
+    expect(state.taskComments?.map((c) => c.taskId)).toEqual(["task-outer"]);
+    expect(state.taskComments?.[0].body).toMatch(
+      /passed after 1 recorded flake retry:\nverify-flake-retry: row=TestX ledger=lms-witness retry=passed/,
+    );
+    if (outcome.kind === "ready_to_land") outcome.assembled.release();
+  }, 40_000);
+
+  it("an INFRA rejection records nothing: the unchanged resubmission is verified again", async () => {
+    const ledger = memoryLedger();
+    const state = makeGroupState({
+      inner: { verifyCmd: "echo inner-ok" },
+      outer: { verifyCmd: failWith("kind=infra ") },
+    });
+    const r = await runGroupIntegration(
+      { id: "grp-3e", members: state.group.members },
+      depsFor(state, { rejectedTips: ledger }),
+    );
+    expect(r.kind).toBe("rejected");
+    expect(ledger.keys()).toEqual([]);
   }, 40_000);
 
   // ── 4. concurrent verify overlap ──

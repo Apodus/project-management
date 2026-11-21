@@ -50,7 +50,14 @@ import {
   type AssembleGroupDeps,
 } from "./group-assembly.js";
 import type { MainGitlinkVerdict } from "./git-ops.js";
-import { categorize, declaredVerdict, failureExcerpt } from "./categorize.js";
+import { readFile } from "node:fs/promises";
+import { categorize, declaredVerdict, failureExcerpt, flakeRetryRecords } from "./categorize.js";
+import {
+  isRecordableRejection,
+  tipKey,
+  unchangedResubmissionReason,
+  type RejectedTipLedger,
+} from "./rejected-tips.js";
 // Campaign 2026-08-15 §S1: the group lane is a second CALLER of the 2026-08-04
 // kill seam's helpers, never a second copy of them.
 import { isTerminalForUs, maybeOpenResolution, watcherTickMs, type BatchDeps } from "./batch.js";
@@ -163,6 +170,12 @@ export interface GroupIntegrationDeps {
    * deps as inline literals need no edit.
    */
   phases?: PhaseSpans;
+  /**
+   * Tips rejected on a defect (rejected-tips.ts): an unchanged resubmission is
+   * refused with the previous reason before assembly. Absent → no refusal, no
+   * record (byte-identical to before).
+   */
+  rejectedTips?: RejectedTipLedger;
 }
 
 // ─── Outcome union ────────────────────────────────────────────────────
@@ -212,6 +225,9 @@ interface MemberBinding {
    */
   outerRef: string | null;
   gitlinkPath: string;
+  /** Each real member's ref RESOLVED in its binding clone (null for a synthetic member): the submission's identity. */
+  innerTip: string | null;
+  outerTip: string | null;
 }
 
 /**
@@ -341,6 +357,8 @@ export async function bindMembersToRoles(
           innerRef: null,
           outerRef: ref,
           gitlinkPath,
+          innerTip: null,
+          outerTip: inOuter,
         },
       };
     }
@@ -355,6 +373,8 @@ export async function bindMembersToRoles(
         innerRef: ref,
         outerRef: null,
         gitlinkPath,
+        innerTip: inInner,
+        outerTip: null,
       },
     };
   }
@@ -363,6 +383,8 @@ export async function bindMembersToRoles(
   //    resolution — UNCHANGED. ──
   let innerMember: MergeRequestView | undefined;
   let outerMember: MergeRequestView | undefined;
+  let innerTip: string | null = null;
+  let outerTip: string | null = null;
 
   for (const m of members) {
     const ref = memberIdentityRef(m);
@@ -403,6 +425,7 @@ export async function bindMembersToRoles(
         };
       }
       innerMember = m;
+      innerTip = inInner;
     } else {
       if (outerMember) {
         return {
@@ -411,6 +434,7 @@ export async function bindMembersToRoles(
         };
       }
       outerMember = m;
+      outerTip = inOuter;
     }
   }
 
@@ -439,6 +463,8 @@ export async function bindMembersToRoles(
       innerRef: memberIdentityRef(innerMember) as string,
       outerRef: memberIdentityRef(outerMember) as string,
       gitlinkPath,
+      innerTip,
+      outerTip,
     },
   };
 }
@@ -1104,6 +1130,22 @@ export async function runGroupIntegration(
   }
   const { innerMember, outerMember, innerRef, outerRef, gitlinkPath } = bound.binding;
 
+  // ── 1b. An unchanged resubmission of tips already rejected on a defect is
+  //        refused with the previous reason, from FORMING like a binding
+  //        failure: nothing is assembled, verified or picked up. ──
+  const submissionKey = tipKey(bound.binding.innerTip, bound.binding.outerTip);
+  const prior = submissionKey !== null ? deps.rejectedTips?.lookup(submissionKey) : undefined;
+  if (submissionKey !== null && prior) {
+    const reason = unchangedResubmissionReason(submissionKey, prior);
+    logger.info({ groupId: group.id, priorGroupId: prior.groupId, key: submissionKey }, reason);
+    await rejectGroupLegibly(pmClient, logger, group, {
+      reason,
+      category: "policy",
+      taskIds: group.members.map((m) => m.taskId).filter((t): t is string => t != null),
+    });
+    return { kind: "rejected", reason };
+  }
+
   // ── 2. assembleGroup (leases BOTH correlated worktrees, rebases, assembles)
   //       BEFORE any PM state change. ──
   const asmDeps: AssembleGroupDeps = {
@@ -1642,12 +1684,67 @@ export async function runGroupIntegration(
       { groupId: group.id, reason },
       "assembled verify failed; group rejected, worktrees released",
     );
+    // A defect verdict on these exact tips: their unchanged resubmission is refused (1b).
+    const failingRes = failingRepo === "inner" ? resI : resO;
+    const infra = declaredVerdict(`${failingRes.stdout}\n${failingRes.stderr}`)?.kind === "infra";
+    if (
+      deps.rejectedTips &&
+      submissionKey !== null &&
+      isRecordableRejection(rejectCategory, infra)
+    ) {
+      try {
+        await deps.rejectedTips.record(submissionKey, {
+          rejectedAt: new Date().toISOString(),
+          groupId: group.id,
+          category: rejectCategory,
+          reason,
+        });
+      } catch (err) {
+        logger.warn(
+          { groupId: group.id, err: errMessage(err) },
+          "recording the rejected tips failed (non-fatal)",
+        );
+      }
+    }
     return { kind: "rejected", reason };
   }
 
   // ── 7. All-pass → ready_to_land (Step-10/11 seam). ──
   // Do NOT release worktrees (Step 11 lands from them). Do NOT complete the
   // attempts as passed (Step 11 completes with the treeSha on land).
+  //
+  // A pass that needed a verifier's ledgered flake retry is a pass, never a
+  // silent one: each `verify-flake-retry:` line is posted on the members'
+  // tasks. Read from the LOG FILE: the rows print mid-log, where the bounded
+  // capture elides. Best-effort: a failed read or post never blocks the land.
+  const retries: string[] = [];
+  for (const res of [resI, resO]) {
+    if (!res.logPath) continue;
+    try {
+      retries.push(...flakeRetryRecords(await readFile(res.logPath, "utf8")));
+    } catch (err) {
+      logger.warn(
+        { groupId: group.id, err: errMessage(err) },
+        "reading the log for flake retries failed (non-fatal)",
+      );
+    }
+  }
+  if (retries.length > 0) {
+    for (const taskId of group.members.map((m) => m.taskId).filter((t): t is string => t != null)) {
+      try {
+        await pmClient.postTaskComment(taskId, {
+          body: `Merge group verify passed after ${retries.length} recorded flake retr${retries.length === 1 ? "y" : "ies"}:\n${retries.join("\n")}`,
+          metadata: { groupId: group.id, flakeRetries: retries },
+        });
+      } catch (err) {
+        logger.warn(
+          { groupId: group.id, taskId, err: errMessage(err) },
+          "flake-retry comment post failed (non-fatal)",
+        );
+      }
+    }
+    logger.info({ groupId: group.id, retries }, "group verify passed with recorded flake retries");
+  }
   logger.info(
     { groupId: group.id, Ri: asm.Ri, Ro: asm.Ro },
     "group assembled verify passed; ready to land",

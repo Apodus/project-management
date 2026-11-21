@@ -303,6 +303,15 @@ export function declaredVerdict(text: string): DeclaredVerdict | null {
   return { category, kind, reason: last[2].trim().slice(0, 500) };
 }
 
+/**
+ * Every `verify-flake-retry: ...` line a verifier printed: a row that failed only
+ * in cases its ledger lists and was re-run once. The integrator surfaces them on
+ * a PASS too (a retry is recorded, never hidden).
+ */
+export function flakeRetryRecords(text: string): string[] {
+  return [...text.matchAll(/^verify-flake-retry: [^\r\n]+/gm)].map((m) => m[0].slice(0, 500));
+}
+
 export function categorize(input: CategorizeInput): CategorizeResult {
   const { exitCode, signal, timedOut } = input;
 

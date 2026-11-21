@@ -44,6 +44,7 @@ import { recoverOrphanedInner, type RecoverResult } from "./group-recovery.js";
 import { reclaimResolvingResolutions } from "./reclaim-resolutions.js";
 import { createPhaseRecorder, type PhaseSpans } from "./phase-recorder.js";
 import type { LaneHealthState } from "./heartbeat.js";
+import type { RejectedTipLedger } from "./rejected-tips.js";
 
 const LOG_EXCERPT_CAP = 4096;
 
@@ -602,6 +603,8 @@ export interface GroupLaneDeps {
   integratorId?: string;
   innerLogsDir?: string;
   outerLogsDir?: string;
+  /** Tips rejected on a defect; an unchanged resubmission is refused (rejected-tips.ts). */
+  rejectedTips?: RejectedTipLedger;
   /**
    * Free any per-repo worktree slot still leased when the group pass ends, and
    * return how many there were. The cross-repo mirror of the batch lane's
@@ -2973,6 +2976,7 @@ export async function runGroupLaneOnce(deps: RunBatchLoopDeps): Promise<RunGroup
         resource,
         cacheEnabled: deps.cacheEnabled,
         cacheMode: deps.cacheMode,
+        rejectedTips: groupLane.rejectedTips,
       },
     );
 
