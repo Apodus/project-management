@@ -640,6 +640,7 @@ async function main(): Promise<void> {
       cacheMode: cfg.cacheMode,
       gitRemote: cfg.gitRemote,
       gitMainBranch: cfg.gitMainBranch,
+      managedGitlinkPaths: gitlinkPurgePaths,
       groupLane,
       // Phase 7.6.1: gate + budget for the reclaim sweep that recovers
       // `resolving` resolutions stranded by a dead/timed-out resolver session.

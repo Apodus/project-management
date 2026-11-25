@@ -20,6 +20,12 @@ async function pathExistsLocal(p: string): Promise<boolean> {
 
 // ─── Result types ─────────────────────────────────────────────────
 
+export interface AlignSubmoduleResult {
+  aligned: boolean;
+  from: string | null;
+  to: string | null;
+}
+
 export interface RebaseSuccess {
   ok: true;
   treeSha: string;
@@ -380,6 +386,14 @@ export interface GitOps {
    * non-gitlink path is a real error, §11).
    */
   readSubmoduleGitlink(gitlinkPath: string): Promise<string>;
+  /**
+   * Single-repo lane (verify-throughput Phase 2 §6): align an existing `.git`
+   * submodule checkout at `gitlinkPath` to the 160000 gitlink SHA committed in
+   * `HEAD`. No-op if `HEAD` has no gitlink there, if the directory is not a
+   * `.git` checkout, or if its HEAD already matches. Leaves untracked build
+   * outputs intact.
+   */
+  alignSubmoduleCheckout?(gitlinkPath: string): Promise<AlignSubmoduleResult>;
   /**
    * §5.4 / §5.2 step 9. Expand the inner tree `sha` into the outer WORKING TREE
    * at `gitlinkPath` on disk, so the outer verify sees the new inner SOURCES
@@ -1332,6 +1346,49 @@ export function createGitOps(git: SimpleGit, opts: GitOpsOptions = {}): GitOps {
     );
   }
 
+  async function alignSubmoduleCheckout(gitlinkPath: string): Promise<AlignSubmoduleResult> {
+    const topLevel = (await git.revparse(["--show-toplevel"])).trim();
+    const target = await lsTreeGitlinkTarget("HEAD", gitlinkPath, topLevel);
+    if (!target) {
+      return { aligned: false, from: null, to: null };
+    }
+    const subDir = path.join(topLevel, ...gitlinkPath.split("/"));
+    if (!(await pathExistsLocal(path.join(subDir, ".git")))) {
+      return { aligned: false, from: null, to: target };
+    }
+    const headRes = await runGitCapture(["rev-parse", "HEAD"], subDir);
+    const currentHead = headRes.code === 0 ? headRes.stdout.trim() : null;
+    if (currentHead === target) {
+      return { aligned: false, from: currentHead, to: target };
+    }
+    const hasCommit = await runGitCapture(["cat-file", "-e", `${target}^{commit}`], subDir);
+    if (hasCommit.code !== 0) {
+      const fetchSha = await runGitCapture(["fetch", "--quiet", gitRemote, target], subDir);
+      if (fetchSha.code !== 0) {
+        const fetchAll = await runGitCapture(["fetch", "--quiet", gitRemote], subDir);
+        if (fetchAll.code !== 0) {
+          throw new Error(
+            `alignSubmoduleCheckout(${gitlinkPath}): failed to fetch ${target} from ${gitRemote}: ${fetchAll.stderr.trim() || fetchSha.stderr.trim()}`,
+          );
+        }
+      }
+    }
+    const co = await runGitCapture(["checkout", "--detach", "--force", target], subDir);
+    if (co.code !== 0) {
+      throw new Error(
+        `alignSubmoduleCheckout(${gitlinkPath}): checkout ${target} failed: ${co.stderr.trim()}`,
+      );
+    }
+    const verifyHead = await runGitCapture(["rev-parse", "HEAD"], subDir);
+    const landedHead = verifyHead.code === 0 ? verifyHead.stdout.trim() : null;
+    if (landedHead !== target) {
+      throw new Error(
+        `alignSubmoduleCheckout(${gitlinkPath}): HEAD after checkout is ${landedHead ?? "unknown"}, expected ${target}`,
+      );
+    }
+    return { aligned: true, from: currentHead, to: target };
+  }
+
   async function materializeSubmoduleWorktree(
     gitlinkPath: string,
     sha: string,
@@ -1884,6 +1941,7 @@ export function createGitOps(git: SimpleGit, opts: GitOpsOptions = {}): GitOps {
     resolveRef,
     updateSubmoduleGitlink,
     readSubmoduleGitlink,
+    alignSubmoduleCheckout,
     materializeSubmoduleWorktree,
     runVerify,
     readLogTail,

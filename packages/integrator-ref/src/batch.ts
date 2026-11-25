@@ -284,6 +284,12 @@ export interface BatchDeps {
   hostSlots: HostSlots;
   gitRemote: string;
   gitMainBranch: string;
+  /**
+   * Managed gitlink paths (from `linked_repos`) whose submodule checkouts in the
+   * single-repo slot must be aligned to the rebased tree's committed gitlink SHA
+   * before verify runs. Absent/empty ⇒ no-op.
+   */
+  managedGitlinkPaths?: string[];
   /** Override the batch-id minter (tests). Defaults to a random UUID. */
   newBatchId?: () => string;
   /** Lock heartbeat cadence; defaults to 60s (design §9.2). */
@@ -2514,6 +2520,42 @@ async function admitAndRebase(
     );
     if (res.outcome === "rejected") ctx.rejected.push(req.id);
     return member;
+  }
+  if (deps.managedGitlinkPaths?.length && member.worktree) {
+    const memberGitOps = deps.gitOps(member.worktree.path);
+    if (memberGitOps.alignSubmoduleCheckout) {
+      for (const gp of deps.managedGitlinkPaths) {
+        try {
+          const aligned = await memberGitOps.alignSubmoduleCheckout(gp);
+          if (aligned.aligned) {
+            deps.logger.info(
+              { requestId: req.id, gitlinkPath: gp, from: aligned.from, to: aligned.to },
+              "aligned managed gitlink checkout to rebased tree",
+            );
+          }
+        } catch (err) {
+          const reason = `managed gitlink alignment failed (${gp}): ${errMessage(err)}`;
+          deps.logger.warn({ requestId: req.id, gitlinkPath: gp, err: errMessage(err) }, reason);
+          const res = await onMemberFailed(
+            member,
+            batch,
+            deps,
+            {
+              kind: "verify",
+              exitCode: 1,
+              signal: null,
+              stdout: "",
+              stderr: `verify-verdict: FAIL kind=infra phase setup: ${reason}\n`,
+              timedOut: false,
+              categoryOverride: { category: "other", reason },
+            },
+            ctx,
+          );
+          if (res.outcome === "rejected") ctx.rejected.push(req.id);
+          return member;
+        }
+      }
+    }
   }
   member.state = "verifying";
   return member;

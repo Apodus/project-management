@@ -39,6 +39,11 @@ release line, so a client can cite a single version for the system they run.
   the same `rejected-tips.json`, now ONE ledger instance shared by both lanes (`BatchDeps.rejectedTips`;
   `GroupLaneDeps.rejectedTips` is gone). Only the member's own defect verdict is recorded. The refusal
   message names the rejecting unit as `by <group id>` or `by request:<id>`.
+- **integrator: single-repo lane aligns managed gitlink checkouts to the rebased tree.** After
+  rebasing a single-repo request, the daemon aligns every initialized submodule checkout named in
+  `linked_repos` (`managedGitlinkPaths`) to `HEAD`'s committed 160000 gitlink SHA (fetching if
+  needed, leaving build directories intact), preventing stale-checkout rejections on outer-only
+  requests.
 
 - **server: no merge group of any form without `linked_repos` (C4-P3b).** Creating a group by
   `members[]`, `member_request_ids[]`, `synthesize_outer` or `synthesize_inner` on a project whose
