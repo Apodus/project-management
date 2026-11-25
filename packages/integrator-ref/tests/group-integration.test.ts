@@ -939,7 +939,7 @@ describe.skipIf(!GIT_AVAILABLE)("runGroupIntegration (real two-repo)", () => {
     expect(r2.kind).toBe("rejected");
     expect(again.rejectPayload?.category).toBe("policy");
     expect(again.rejectPayload?.reason).toMatch(
-      /^unchanged resubmission: .* \(group grp-3d1\) as: assembled verify failed: outer/,
+      /^unchanged resubmission: .* \(by grp-3d1\) as: assembled verify failed: outer/,
     );
     // Refused from FORMING: nothing picked up, nothing verified.
     expect(again.calls).not.toContain("markGroupIntegrating");

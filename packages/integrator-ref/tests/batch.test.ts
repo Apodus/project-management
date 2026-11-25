@@ -38,6 +38,7 @@ import { reclaimStrandedRequests } from "../src/recovery.js";
 import { buildHeartbeat } from "../src/heartbeat.js";
 import { PmApiError, PmClient } from "../src/pm-client.js";
 import type { RepoLane } from "../src/group-integration.js";
+import type { RejectedTip, RejectedTipLedger } from "../src/rejected-tips.js";
 
 function hasGit(): boolean {
   try {
@@ -1017,6 +1018,55 @@ describe.skipIf(!GIT_AVAILABLE)("runBatchOnce (real git + fake PM)", () => {
     expect(state.calls).toContain("releaseLock");
     expect(state.lockHeld).toBe(false);
     expect(deps.pool.leasedCount).toBe(0);
+  });
+
+  function memoryLedger(): RejectedTipLedger & { keys: () => string[] } {
+    const m = new Map<string, RejectedTip>();
+    return {
+      lookup: (k) => m.get(k),
+      record: async (k, e) => void m.set(k, e),
+      keys: () => [...m.keys()],
+    };
+  }
+
+  it("single-repo lane: a defect rejection records the tip; the same tip resubmitted is refused before verify", async () => {
+    const ledger = memoryLedger();
+    const first = makeRequest({ id: "req-bad-1", branch: "feature/badtest", verifyCmd: "exit 1" });
+    const s1: FakeState = { requests: [first], attempts: [], lockHeld: false, calls: [] };
+    const d1 = await depsFor(s1, { worktreeRoot: path.join(tmpRoot, "wt-resub-1") });
+    d1.rejectedTips = ledger;
+    await runBatchOnce(d1);
+    expect(first.status).toBe("rejected");
+    expect(ledger.keys()).toHaveLength(1);
+    expect(ledger.keys()[0]).toMatch(/^-:[0-9a-f]{40}$/);
+
+    // A fresh request on the same, unchanged branch tip, whose verify WOULD pass.
+    const again = makeRequest({ id: "req-bad-2", branch: "feature/badtest", verifyCmd: "exit 0" });
+    const s2: FakeState = { requests: [again], attempts: [], lockHeld: false, calls: [] };
+    const d2 = await depsFor(s2, { worktreeRoot: path.join(tmpRoot, "wt-resub-2") });
+    d2.rejectedTips = ledger;
+    await runBatchOnce(d2);
+    expect(again.status).toBe("rejected");
+    expect(again.rejectCategory).toBe("policy");
+    expect(again.rejectReason).toMatch(
+      /^unchanged resubmission: tips -:[0-9a-f]{40} were rejected .* \(by request:req-bad-1\)/,
+    );
+    expect(d2.pool.leasedCount).toBe(0);
+  });
+
+  it("single-repo lane: an INFRA verdict records nothing", async () => {
+    const ledger = memoryLedger();
+    const req = makeRequest({
+      id: "req-infra",
+      branch: "feature/badtest",
+      verifyCmd: `node -e "console.log('verify-verdict: FAIL kind=infra phase setup: NETSDK1018'); process.exit(1)"`,
+    });
+    const s: FakeState = { requests: [req], attempts: [], lockHeld: false, calls: [] };
+    const d = await depsFor(s, { worktreeRoot: path.join(tmpRoot, "wt-resub-3") });
+    d.rejectedTips = ledger;
+    await runBatchOnce(d);
+    expect(req.status).toBe("rejected");
+    expect(ledger.keys()).toEqual([]);
   });
 
   /**

@@ -19,6 +19,7 @@ import path from "node:path";
  */
 export interface RejectedTip {
   rejectedAt: string;
+  /** The rejecting unit: a group id, or `request:<id>` for a single-repo (batch-lane) rejection. */
   groupId: string;
   category: string;
   reason: string;
@@ -72,7 +73,7 @@ export function createFileRejectedTipLedger(file: string): RejectedTipLedger {
 
 export function unchangedResubmissionReason(key: string, prior: RejectedTip): string {
   return (
-    `unchanged resubmission: tips ${key} were rejected at ${prior.rejectedAt} (group ${prior.groupId}) as: ` +
+    `unchanged resubmission: tips ${key} were rejected at ${prior.rejectedAt} (by ${prior.groupId}) as: ` +
     `${prior.reason} — not re-verified. Push a new commit to resubmit (an empty commit is enough when main ` +
     `has changed under the failure).`
   );

@@ -532,8 +532,6 @@ async function main(): Promise<void> {
       integratorId: undefined,
       innerLogsDir: undefined,
       outerLogsDir: undefined,
-      // Beside the lane's worktrees and logs; survives daemon restarts.
-      rejectedTips: createFileRejectedTipLedger(path.join(cfg.worktreeRoot, "rejected-tips.json")),
       // §14.15 slot-leak seal for the cross-repo lane: at the end of a group
       // pass nothing legitimately holds a per-repo slot (the land releases in
       // its own finally), so anything still leased is stranded and would wedge
@@ -615,6 +613,8 @@ async function main(): Promise<void> {
   await runBatchLoop(
     {
       pmClient,
+      // ONE ledger for both lanes, beside the lane's worktrees and logs; survives daemon restarts.
+      rejectedTips: createFileRejectedTipLedger(path.join(cfg.worktreeRoot, "rejected-tips.json")),
       pool,
       gitOps: makeGitOps,
       logger,

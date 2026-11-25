@@ -34,6 +34,11 @@ release line, so a client can cite a single version for the system they run.
   before assembly. A new commit (an empty one is enough) is a new submission.
 - **integrator: a pass that needed a verifier's recorded flake retry says so.** Every
   `verify-flake-retry: ...` line in a passing group's verify logs is posted on the members' tasks.
+- **integrator: the single-repo lane refuses an unchanged resubmission too.** The batch lane keys a
+  member by the commit its ref resolved to before the rebase (`-:<tip>`, the lone-outer group key) in
+  the same `rejected-tips.json`, now ONE ledger instance shared by both lanes (`BatchDeps.rejectedTips`;
+  `GroupLaneDeps.rejectedTips` is gone). Only the member's own defect verdict is recorded. The refusal
+  message names the rejecting unit as `by <group id>` or `by request:<id>`.
 
 - **server: no merge group of any form without `linked_repos` (C4-P3b).** Creating a group by
   `members[]`, `member_request_ids[]`, `synthesize_outer` or `synthesize_inner` on a project whose

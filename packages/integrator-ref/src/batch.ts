@@ -30,7 +30,12 @@ import type {
   VerifyStepResult,
 } from "@pm/shared";
 import { type PmClient } from "./pm-client.js";
-import { categorize, classifyVerifyFailure, failureExcerpt } from "./categorize.js";
+import {
+  categorize,
+  classifyVerifyFailure,
+  declaredVerdict,
+  failureExcerpt,
+} from "./categorize.js";
 import { runPipeline, toVerifyStepResults } from "./verify-pipeline.js";
 import { isApiError, errMessage } from "./loop.js";
 import {
@@ -44,7 +49,12 @@ import { recoverOrphanedInner, type RecoverResult } from "./group-recovery.js";
 import { reclaimResolvingResolutions } from "./reclaim-resolutions.js";
 import { createPhaseRecorder, type PhaseSpans } from "./phase-recorder.js";
 import type { LaneHealthState } from "./heartbeat.js";
-import type { RejectedTipLedger } from "./rejected-tips.js";
+import {
+  isRecordableRejection,
+  tipKey,
+  unchangedResubmissionReason,
+  type RejectedTipLedger,
+} from "./rejected-tips.js";
 import { postFlakeRetries } from "./flake-retries.js";
 
 const LOG_EXCERPT_CAP = 4096;
@@ -120,6 +130,7 @@ export interface Member {
   worktree: Worktree | null; // leased slot; null once freed
   base: SpeculativeBase | null;
   rebasedTreeSha: string | null; // this member's rebased HEAD; base for K+1
+  tipSha?: string | null; // the submitted commit before the rebase: the unchanged-resubmission key
   landedSha: string | null;
   attemptId: string | null; // current open attempt
   predecessorChain: { requestId: string; rebasedTreeSha: string }[];
@@ -243,6 +254,11 @@ export type BatchEvent =
  */
 export interface BatchDeps {
   pmClient: PmClient;
+  /**
+   * Tips rejected on a defect (rejected-tips.ts). ONE instance serves the single-repo lane and the group lane,
+   * so a tip rejected in one is refused in the other and two writers never rewrite each other's file.
+   */
+  rejectedTips?: RejectedTipLedger;
   pool: WorktreePool;
   gitOps: (worktreePath: string) => GitOps;
   logger: Logger;
@@ -604,8 +620,6 @@ export interface GroupLaneDeps {
   integratorId?: string;
   innerLogsDir?: string;
   outerLogsDir?: string;
-  /** Tips rejected on a defect; an unchanged resubmission is refused (rejected-tips.ts). */
-  rejectedTips?: RejectedTipLedger;
   /**
    * Free any per-repo worktree slot still leased when the group pass ends, and
    * return how many there were. The cross-repo mirror of the batch lane's
@@ -1052,6 +1066,29 @@ export async function onMemberFailed(
     );
     member.state = "failed";
     releaseSlot();
+    // This member's OWN verify verdict on a defect: its unchanged resubmission is refused (admitAndRebase).
+    // An override (a stall kill, a resubmission refusal) is not a verdict about the code.
+    const infra = declaredVerdict(`${failure.stdout}\n${failure.stderr}`)?.kind === "infra";
+    if (
+      deps.rejectedTips &&
+      member.tipSha &&
+      !failure.categoryOverride &&
+      isRecordableRejection(cat.category, infra)
+    ) {
+      try {
+        await deps.rejectedTips.record(tipKey(null, member.tipSha) as string, {
+          rejectedAt: new Date().toISOString(),
+          groupId: `request:${requestId}`,
+          category: cat.category,
+          reason,
+        });
+      } catch (err) {
+        deps.logger.warn(
+          { requestId, err: errMessage(err) },
+          "recording the rejected tip failed (non-fatal)",
+        );
+      }
+    }
     await invalidateSuffix(member, batch, deps, ctx);
     return { outcome: "rejected", category: cat.category };
   }
@@ -2452,6 +2489,32 @@ async function admitAndRebase(
     return member;
   }
   member.rebasedTreeSha = rebase.treeSha;
+  // The submission's identity: the commit the ref resolved to BEFORE the rebase. Keyed exactly as a lone-outer
+  // group keys it (`-:<tip>`), so a tip rejected in one lane is refused in the other.
+  member.tipSha = rebase.checkedOutSha ?? req.commitSha ?? null;
+  const key = member.tipSha ? tipKey(null, member.tipSha) : null;
+  const prior = key ? deps.rejectedTips?.lookup(key) : undefined;
+  if (key && prior) {
+    const reason = unchangedResubmissionReason(key, prior);
+    deps.logger.info({ requestId: req.id, priorGroupId: prior.groupId, key }, reason);
+    const res = await onMemberFailed(
+      member,
+      batch,
+      deps,
+      {
+        kind: "verify",
+        exitCode: 1,
+        signal: null,
+        stdout: "",
+        stderr: reason,
+        timedOut: false,
+        categoryOverride: { category: "policy", reason },
+      },
+      ctx,
+    );
+    if (res.outcome === "rejected") ctx.rejected.push(req.id);
+    return member;
+  }
   member.state = "verifying";
   return member;
 }
@@ -2988,7 +3051,7 @@ export async function runGroupLaneOnce(deps: RunBatchLoopDeps): Promise<RunGroup
         resource,
         cacheEnabled: deps.cacheEnabled,
         cacheMode: deps.cacheMode,
-        rejectedTips: groupLane.rejectedTips,
+        rejectedTips: deps.rejectedTips,
       },
     );
 
