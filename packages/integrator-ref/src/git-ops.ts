@@ -226,6 +226,33 @@ export interface PushFailure {
 
 export type PushResult = PushSuccess | PushFailure;
 
+/**
+ * The line game_one's machine queue (rynx/tools/machine_queue.ps1) prints once a
+ * verify command may start: admitted on a slot, inline inside an already-queued
+ * job, or bypassed by the owner. runVerify's timeout clock restarts at the first one.
+ */
+export const MACHINE_QUEUE_ADMITTED =
+  /^machine-queue: (?:admitted (?:build|measure)\b|.* running inline\b|BYPASS:)/;
+
+/**
+ * Complete-line matcher over chunked stream output (a line may span chunks; each
+ * stream keeps its own partial line). `feed` is true when a completed line matches.
+ */
+export function createLineScanner(pattern: RegExp): {
+  feed(stream: string, chunk: string): boolean;
+} {
+  const partial = new Map<string, string>();
+  return {
+    feed(stream: string, chunk: string): boolean {
+      const text = (partial.get(stream) ?? "") + chunk;
+      const lines = text.split(/\r?\n/);
+      const rest = lines.pop() ?? "";
+      partial.set(stream, rest.length > 4096 ? rest.slice(-4096) : rest);
+      return lines.some((l) => pattern.test(l));
+    },
+  };
+}
+
 export interface VerifyResult {
   exitCode: number;
   signal: NodeJS.Signals | null;
@@ -234,6 +261,12 @@ export interface VerifyResult {
   durationMs: number;
   timedOut: boolean;
   logPath: string;
+  /**
+   * Milliseconds the verify waited in the host's machine queue before it was
+   * admitted: the first line matching MACHINE_QUEUE_ADMITTED. Undefined when the
+   * command printed none (an unqueued verify command).
+   */
+  queueWaitMs?: number;
   /**
    * Set ONLY when the child failed to spawn (e.g. ENOENT/EACCES) — the
    * `child.on("error")` handler captures the error message here BEFORE resolving.
@@ -1604,31 +1637,51 @@ export function createGitOps(git: SimpleGit, opts: GitOpsOptions = {}): GitOps {
         if (liveness) liveness.lastOutputAt = Date.now();
       };
 
+      // The verify's clock starts when the host ADMITS it: a verify command run
+      // through the machine queue (game_one rynx/tools/machine_queue.ps1) may wait
+      // for a slot, and that wait is the host's, not the verify's. The first
+      // admission line restarts the timeout once; a command that prints none keeps
+      // the clock from spawn (unchanged behaviour).
+      let queueWaitMs: number | undefined;
+      const admission = createLineScanner(MACHINE_QUEUE_ADMITTED);
+      const armTimeout = (): NodeJS.Timeout => {
+        const t = setTimeout(() => {
+          timedOut = true;
+          if (child.pid !== undefined) {
+            killTree(child.pid, "SIGTERM");
+            sigkillTimer = setTimeout(() => {
+              if (child.pid !== undefined) killTree(child.pid, "SIGKILL");
+            }, killGrace);
+            // Don't keep the event loop alive solely for the grace timer.
+            sigkillTimer.unref?.();
+          }
+        }, timeoutMs);
+        t.unref?.();
+        return t;
+      };
+      const noteAdmission = (s: string, stream: "out" | "err"): void => {
+        if (queueWaitMs !== undefined || settled || timedOut || !admission.feed(stream, s)) return;
+        queueWaitMs = Date.now() - start;
+        clearTimeout(timeout);
+        timeout = armTimeout();
+      };
+
       child.stdout?.on("data", (d: Buffer) => {
         const s = d.toString();
         markAlive();
         logStream.write(s);
         stdoutBuf.append(s);
+        noteAdmission(s, "out");
       });
       child.stderr?.on("data", (d: Buffer) => {
         const s = d.toString();
         markAlive();
         logStream.write(s);
         stderrBuf.append(s);
+        noteAdmission(s, "err");
       });
 
-      const timeout = setTimeout(() => {
-        timedOut = true;
-        if (child.pid !== undefined) {
-          killTree(child.pid, "SIGTERM");
-          sigkillTimer = setTimeout(() => {
-            if (child.pid !== undefined) killTree(child.pid, "SIGKILL");
-          }, killGrace);
-          // Don't keep the event loop alive solely for the grace timer.
-          sigkillTimer.unref?.();
-        }
-      }, timeoutMs);
-      timeout.unref?.();
+      let timeout = armTimeout();
 
       const finish = (exitCode: number, exitSignal: NodeJS.Signals | null): void => {
         // Settled/finished guard: a spawn `error` can arrive after a partial
@@ -1648,6 +1701,7 @@ export function createGitOps(git: SimpleGit, opts: GitOpsOptions = {}): GitOps {
             timedOut,
             spawnError,
             logPath: runOpts.logPath,
+            ...(queueWaitMs === undefined ? {} : { queueWaitMs }),
           });
         });
       };
