@@ -51,6 +51,11 @@ import {
 } from "./group-assembly.js";
 import type { MainGitlinkVerdict } from "./git-ops.js";
 import { categorize, declaredVerdict, failureExcerpt } from "./categorize.js";
+import {
+  NOT_ADMITTED_BACKOFF_MS,
+  notAdmittedExit,
+  notAdmittedRetryReason,
+} from "./not-admitted.js";
 import { postFlakeRetries } from "./flake-retries.js";
 import {
   isRecordableRejection,
@@ -129,6 +134,8 @@ export interface GroupIntegrationDeps {
    * (`UNBOUNDED_HOST_SLOTS` when lanes.json declares no `hostSlots`).
    */
   hostSlots: HostSlots;
+  /** The not-admitted retry schedule (not-admitted.ts); default `NOT_ADMITTED_BACKOFF_MS`. */
+  notAdmittedBackoffMs?: readonly number[];
   /**
    * Campaign 2026-08-15 §S1: the two kill-seam arms, in MILLISECONDS, same
    * units and same meaning as `BatchDeps`. `0`/absent disables that arm.
@@ -541,6 +548,30 @@ function syntheticInnerPass(): PipelineResult {
  * duration, which would report a 26-minute verify for a pass that spent
  * milliseconds on a lookup.
  */
+/**
+ * The machine queue's exit when every repo that failed ON ITS OWN was never
+ * admitted (a sibling stopped by the infra cut has no verdict of its own); null
+ * for a pass, a killed pass, or any repo that failed after it ran.
+ */
+function groupNotAdmitted(v: {
+  pipeI: PipelineResult;
+  pipeO: PipelineResult;
+  abortState: GroupAbortState;
+  cut: { by: "inner" | "outer" | null };
+}): number | null {
+  if (v.abortState.reason !== null) return null;
+  const own: PipelineResult[] = [];
+  if (v.pipeI.outcome === "fail" && v.cut.by !== "outer") own.push(v.pipeI);
+  if (v.pipeO.outcome === "fail" && v.cut.by !== "inner") own.push(v.pipeO);
+  let exit: number | null = null;
+  for (const r of own) {
+    const e = notAdmittedExit((r.failingStep ?? r.steps[0]).verify);
+    if (e === null) return null;
+    exit ??= e;
+  }
+  return exit;
+}
+
 function recordRepoVerify(
   phases: PhaseSpans,
   pipeline: PipelineResult,
@@ -1366,171 +1397,203 @@ export async function runGroupIntegration(
     }
   }
 
-  // ── 4. startAttempt per member (§5.3) — base = the SHA the per-repo rebase
-  //       anchored to (Mi / Mo). No batch tags (a group is not a batch). ──
-  const innerAttempt = await pmClient.startAttempt(innerMember.id, asm.baseInnerSha, {});
-  const outerAttempt = await pmClient.startAttempt(outerMember.id, asm.baseOuterSha, {});
+  // A pass the host's machine queue never admitted is re-run (both repos, fresh
+  // attempts) on the not-admitted schedule (not-admitted.ts); every other
+  // outcome leaves this loop after its first pass, exactly as before.
+  const notAdmittedSchedule = deps.notAdmittedBackoffMs ?? NOT_ADMITTED_BACKOFF_MS;
+  const verifyPass = async () => {
+    // ── 4. startAttempt per member (§5.3) — base = the SHA the per-repo rebase
+    //       anchored to (Mi / Mo). No batch tags (a group is not a batch). ──
+    const innerAttempt = await pmClient.startAttempt(innerMember.id, asm.baseInnerSha, {});
+    const outerAttempt = await pmClient.startAttempt(outerMember.id, asm.baseOuterSha, {});
 
-  // ── 5. CONCURRENT assembled verify + AND (§5.3). BOTH must settle (do NOT
-  //       abort the sibling on first-fail) so each attempt gets a truthful
-  //       outcome. ──
-  const innerVerifyCmd = innerMember.verifyCmd ?? deps.defaultVerifyCommand;
-  const outerVerifyCmd = outerMember.verifyCmd ?? deps.defaultVerifyCommand;
+    // ── 5. CONCURRENT assembled verify + AND (§5.3). BOTH must settle (do NOT
+    //       abort the sibling on first-fail) so each attempt gets a truthful
+    //       outcome. ──
+    const innerVerifyCmd = innerMember.verifyCmd ?? deps.defaultVerifyCommand;
+    const outerVerifyCmd = outerMember.verifyCmd ?? deps.defaultVerifyCommand;
 
-  // PHASE 7.5 Step 5: route each per-repo verify through runPipeline. linked_repos
-  // carries NO per-repo verify_steps yet, so each repo uses the synthetic single
-  // step over its existing verify command — byte-identical to today's single
-  // runVerify (the synthetic-step bare logPath == the old logPathFor output).
-  // Groups have no member-level kill → pass `signal: undefined` EXPLICITLY so each
-  // runPipeline mints its own child from an absent parent (no cross-repo abort).
-  const innerSteps: VerifyStep[] = [
-    { id: "verify", command: innerVerifyCmd, depends_on: [], cache_key_inputs: [] },
-  ];
-  const outerSteps: VerifyStep[] = [
-    { id: "verify", command: outerVerifyCmd, depends_on: [], cache_key_inputs: [] },
-  ];
-  const innerLogsDir = deps.innerLogsDir ?? asm.innerWt.logsDir;
-  const outerLogsDir = deps.outerLogsDir ?? asm.outerWt.logsDir;
+    // PHASE 7.5 Step 5: route each per-repo verify through runPipeline. linked_repos
+    // carries NO per-repo verify_steps yet, so each repo uses the synthetic single
+    // step over its existing verify command — byte-identical to today's single
+    // runVerify (the synthetic-step bare logPath == the old logPathFor output).
+    // Groups have no member-level kill → pass `signal: undefined` EXPLICITLY so each
+    // runPipeline mints its own child from an absent parent (no cross-repo abort).
+    const innerSteps: VerifyStep[] = [
+      { id: "verify", command: innerVerifyCmd, depends_on: [], cache_key_inputs: [] },
+    ];
+    const outerSteps: VerifyStep[] = [
+      { id: "verify", command: outerVerifyCmd, depends_on: [], cache_key_inputs: [] },
+    ];
+    const innerLogsDir = deps.innerLogsDir ?? asm.innerWt.logsDir;
+    const outerLogsDir = deps.outerLogsDir ?? asm.outerWt.logsDir;
 
-  // PHASE 7.5 Step 6 (§6): per-repo cache ctx. CLARIFICATION A — asm.Ri/asm.Ro are
-  // COMMIT shas (rebaseOnto / updateSubmoduleGitlink return `git rev-parse HEAD`,
-  // which carries a committer timestamp → NOT a stable cache key). Key each repo
-  // on its REAL content-addressed TREE sha (`<commit>^{tree}`): inner on Ri's
-  // tree, outer on the assembled-outer Ro's tree (the tree with the gitlink→Ri
-  // committed). Both tree shas are distinct → no cross-repo collision under one
-  // resource, AND the cache actually FUNCTIONS (a re-assembly of an identical tree
-  // HITS). `signal: undefined` is explicit (groups have no member-level kill).
-  const groupCacheOn =
-    (deps.cacheEnabled ?? false) &&
-    (deps.cacheMode ?? "off") !== "off" &&
-    deps.projectId !== undefined &&
-    deps.resource !== undefined;
-  let innerCache: PipelineCacheCtx | undefined;
-  let outerCache: PipelineCacheCtx | undefined;
-  if (groupCacheOn) {
-    const [innerTreeSha, outerTreeSha] = await Promise.all([
-      asm.innerGitOps.resolveRef(`${asm.Ri}^{tree}`),
-      asm.outerGitOps.resolveRef(`${asm.Ro}^{tree}`),
-    ]);
-    const mode = deps.cacheMode as CacheMode;
-    innerCache = {
-      enabled: true,
-      mode,
-      pmClient: deps.pmClient,
-      projectId: deps.projectId as string,
-      resource: deps.resource as string,
-      treeSha: innerTreeSha,
-      requestId: innerMember.id,
-    };
-    outerCache = {
-      enabled: true,
-      mode,
-      pmClient: deps.pmClient,
-      projectId: deps.projectId as string,
-      resource: deps.resource as string,
-      treeSha: outerTreeSha,
-      requestId: outerMember.id,
-    };
-  }
-
-  // Inner-verify short-circuit (campaign umbrella-widening P4): a lone-outer
-  // group's inner is a NO-OP — innerRef === null ⇒ Ri === live inner main, an
-  // already-landed-and-verified tree. Running defaultVerifyCommand against it is
-  // redundant AND re-exposes the land to inner-verify flakiness (a transient
-  // inner failure would wrongly reject a change that only touches the outer).
-  // Synthesize a PASS instead of running the pipeline (the outer verify against
-  // Ri remains the sole real gate).
-  // ── Campaign 2026-08-15 §S1: the group kill seam. ONE controller and ONE
-  //    liveness box for the whole pass — a group is an atom, so a kill takes
-  //    both repos, and either repo still producing output means the group is
-  //    still alive. Started only HERE, after markGroupIntegrating + startAttempt:
-  //    see `startGroupVerifyWatcher` for why running it any earlier would kill
-  //    every group during assembly. ──
-  const verifyAbort = new AbortController();
-  const groupLiveness = { lastOutputAt: Date.now() };
-  // ONE host slot for the atom: both pipelines share the group's ticket.
-  const groupSlot = deps.hostSlots.lease(group.id);
-  const abortState: GroupAbortState = { reason: null, detail: "" };
-
-  const runInnerPipeline = (): Promise<PipelineResult> => {
-    if (innerRef === null) {
-      return Promise.resolve(syntheticInnerPass());
+    // PHASE 7.5 Step 6 (§6): per-repo cache ctx. CLARIFICATION A — asm.Ri/asm.Ro are
+    // COMMIT shas (rebaseOnto / updateSubmoduleGitlink return `git rev-parse HEAD`,
+    // which carries a committer timestamp → NOT a stable cache key). Key each repo
+    // on its REAL content-addressed TREE sha (`<commit>^{tree}`): inner on Ri's
+    // tree, outer on the assembled-outer Ro's tree (the tree with the gitlink→Ri
+    // committed). Both tree shas are distinct → no cross-repo collision under one
+    // resource, AND the cache actually FUNCTIONS (a re-assembly of an identical tree
+    // HITS). `signal: undefined` is explicit (groups have no member-level kill).
+    const groupCacheOn =
+      (deps.cacheEnabled ?? false) &&
+      (deps.cacheMode ?? "off") !== "off" &&
+      deps.projectId !== undefined &&
+      deps.resource !== undefined;
+    let innerCache: PipelineCacheCtx | undefined;
+    let outerCache: PipelineCacheCtx | undefined;
+    if (groupCacheOn) {
+      const [innerTreeSha, outerTreeSha] = await Promise.all([
+        asm.innerGitOps.resolveRef(`${asm.Ri}^{tree}`),
+        asm.outerGitOps.resolveRef(`${asm.Ro}^{tree}`),
+      ]);
+      const mode = deps.cacheMode as CacheMode;
+      innerCache = {
+        enabled: true,
+        mode,
+        pmClient: deps.pmClient,
+        projectId: deps.projectId as string,
+        resource: deps.resource as string,
+        treeSha: innerTreeSha,
+        requestId: innerMember.id,
+      };
+      outerCache = {
+        enabled: true,
+        mode,
+        pmClient: deps.pmClient,
+        projectId: deps.projectId as string,
+        resource: deps.resource as string,
+        treeSha: outerTreeSha,
+        requestId: outerMember.id,
+      };
     }
-    return runPipeline(innerSteps, {
-      gitOps: asm.innerGitOps,
-      cwd: asm.innerWt.path,
-      verifyTimeoutSec: deps.verifyTimeoutSec,
-      successSentinel: deps.verifySuccessSentinel,
-      signal: verifyAbort.signal,
-      liveness: groupLiveness,
-      hostSlot: groupSlot,
-      logsDir: innerLogsDir,
-      attemptId: innerAttempt.id,
-      cache: innerCache,
-      logger: deps.logger,
-    });
-  };
 
-  const groupWatcher = startGroupVerifyWatcher({
-    members: [innerMember, outerMember],
-    groupId: group.id,
-    controller: verifyAbort,
-    liveness: groupLiveness,
-    state: abortState,
-    pmClient,
-    logger,
-    pollMs: deps.verifyCancelPollMs ?? 0,
-    stallMs: deps.verifyStallMs ?? 0,
-  });
+    // Inner-verify short-circuit (campaign umbrella-widening P4): a lone-outer
+    // group's inner is a NO-OP — innerRef === null ⇒ Ri === live inner main, an
+    // already-landed-and-verified tree. Running defaultVerifyCommand against it is
+    // redundant AND re-exposes the land to inner-verify flakiness (a transient
+    // inner failure would wrongly reject a change that only touches the outer).
+    // Synthesize a PASS instead of running the pipeline (the outer verify against
+    // Ri remains the sole real gate).
+    // ── Campaign 2026-08-15 §S1: the group kill seam. ONE controller and ONE
+    //    liveness box for the whole pass — a group is an atom, so a kill takes
+    //    both repos, and either repo still producing output means the group is
+    //    still alive. Started only HERE, after markGroupIntegrating + startAttempt:
+    //    see `startGroupVerifyWatcher` for why running it any earlier would kill
+    //    every group during assembly. ──
+    const verifyAbort = new AbortController();
+    const groupLiveness = { lastOutputAt: Date.now() };
+    // ONE host slot for the atom: both pipelines share the group's ticket.
+    const groupSlot = deps.hostSlots.lease(group.id);
+    const abortState: GroupAbortState = { reason: null, detail: "" };
 
-  // An INFRA failure (the verifier's `verify-verdict: FAIL kind=infra ...`) dooms
-  // the group whatever the sibling finds, and the sibling's verify is often the
-  // long one (2026-11-08: an outer NETSDK1018 died in 5 min and the group was
-  // rejected 2 h later, on its inner verify's schedule), so it stops the
-  // sibling. A DEFECT does not: each attempt is still owed its own truthful
-  // outcome (the both-settle rule above), and the stopped sibling is completed
-  // `cancelled`, never `failed`.
-  const cut = { by: null as "inner" | "outer" | null };
-  const cutSiblingOnInfra =
-    (label: "inner" | "outer") =>
-    (r: PipelineResult): PipelineResult => {
-      if (r.outcome !== "fail" || cut.by !== null || abortState.reason !== null) return r;
-      const v = (r.failingStep ?? r.steps[0])?.verify;
-      const verdict = v ? declaredVerdict(`${v.stdout}\n${v.stderr}`) : null;
-      if (verdict?.kind === "infra") {
-        cut.by = label;
-        logger.warn(
-          { groupId: group.id, repo: label, reason: verdict.reason },
-          "infra failure: stopping the sibling repo's verify",
-        );
-        verifyAbort.abort();
+    const runInnerPipeline = (): Promise<PipelineResult> => {
+      if (innerRef === null) {
+        return Promise.resolve(syntheticInnerPass());
       }
-      return r;
-    };
-
-  let pipeI: PipelineResult;
-  let pipeO: PipelineResult;
-  try {
-    [pipeI, pipeO] = await Promise.all([
-      runInnerPipeline().then(cutSiblingOnInfra("inner")),
-      runPipeline(outerSteps, {
-        gitOps: asm.outerGitOps,
-        cwd: asm.outerWt.path,
+      return runPipeline(innerSteps, {
+        gitOps: asm.innerGitOps,
+        cwd: asm.innerWt.path,
         verifyTimeoutSec: deps.verifyTimeoutSec,
         successSentinel: deps.verifySuccessSentinel,
         signal: verifyAbort.signal,
         liveness: groupLiveness,
         hostSlot: groupSlot,
-        logsDir: outerLogsDir,
-        attemptId: outerAttempt.id,
-        cache: outerCache,
+        logsDir: innerLogsDir,
+        attemptId: innerAttempt.id,
+        cache: innerCache,
         logger: deps.logger,
-      }).then(cutSiblingOnInfra("outer")),
-    ]);
-  } finally {
-    // A bare clearInterval that cannot throw; nothing downstream may skip it.
-    groupWatcher.stop();
+      });
+    };
+
+    const groupWatcher = startGroupVerifyWatcher({
+      members: [innerMember, outerMember],
+      groupId: group.id,
+      controller: verifyAbort,
+      liveness: groupLiveness,
+      state: abortState,
+      pmClient,
+      logger,
+      pollMs: deps.verifyCancelPollMs ?? 0,
+      stallMs: deps.verifyStallMs ?? 0,
+    });
+
+    // An INFRA failure (the verifier's `verify-verdict: FAIL kind=infra ...`) dooms
+    // the group whatever the sibling finds, and the sibling's verify is often the
+    // long one (2026-11-08: an outer NETSDK1018 died in 5 min and the group was
+    // rejected 2 h later, on its inner verify's schedule), so it stops the
+    // sibling. A DEFECT does not: each attempt is still owed its own truthful
+    // outcome (the both-settle rule above), and the stopped sibling is completed
+    // `cancelled`, never `failed`.
+    const cut = { by: null as "inner" | "outer" | null };
+    const cutSiblingOnInfra =
+      (label: "inner" | "outer") =>
+      (r: PipelineResult): PipelineResult => {
+        if (r.outcome !== "fail" || cut.by !== null || abortState.reason !== null) return r;
+        const v = (r.failingStep ?? r.steps[0])?.verify;
+        const verdict = v ? declaredVerdict(`${v.stdout}\n${v.stderr}`) : null;
+        if (verdict?.kind === "infra") {
+          cut.by = label;
+          logger.warn(
+            { groupId: group.id, repo: label, reason: verdict.reason },
+            "infra failure: stopping the sibling repo's verify",
+          );
+          verifyAbort.abort();
+        }
+        return r;
+      };
+
+    let pipeI: PipelineResult;
+    let pipeO: PipelineResult;
+    try {
+      [pipeI, pipeO] = await Promise.all([
+        runInnerPipeline().then(cutSiblingOnInfra("inner")),
+        runPipeline(outerSteps, {
+          gitOps: asm.outerGitOps,
+          cwd: asm.outerWt.path,
+          verifyTimeoutSec: deps.verifyTimeoutSec,
+          successSentinel: deps.verifySuccessSentinel,
+          signal: verifyAbort.signal,
+          liveness: groupLiveness,
+          hostSlot: groupSlot,
+          logsDir: outerLogsDir,
+          attemptId: outerAttempt.id,
+          cache: outerCache,
+          logger: deps.logger,
+        }).then(cutSiblingOnInfra("outer")),
+      ]);
+    } finally {
+      // A bare clearInterval that cannot throw; nothing downstream may skip it.
+      groupWatcher.stop();
+    }
+    return { innerAttempt, outerAttempt, pipeI, pipeO, abortState, cut };
+  };
+  let verified = await verifyPass();
+  for (let retry = 1; ; retry++) {
+    const exit = groupNotAdmitted(verified);
+    if (exit === null || retry > notAdmittedSchedule.length) break;
+    const backoffMs = notAdmittedSchedule[retry - 1];
+    const reason = notAdmittedRetryReason(exit, retry, notAdmittedSchedule.length, backoffMs);
+    if (innerRef !== null) {
+      recordRepoVerify(phases, verified.pipeI, "inner", innerMember.id, verified.innerAttempt.id);
+    }
+    recordRepoVerify(phases, verified.pipeO, "outer", outerMember.id, verified.outerAttempt.id);
+    for (const attemptId of [verified.innerAttempt.id, verified.outerAttempt.id]) {
+      await pmClient.completeAttempt(attemptId, {
+        status: "failed",
+        failureCategory: "other",
+        failureReason: reason,
+      });
+    }
+    logger.warn(
+      { groupId: group.id, retry, backoffMs },
+      `group verify not admitted by the machine queue: ${reason}`,
+    );
+    await new Promise<void>((resolve) => setTimeout(resolve, backoffMs));
+    verified = await verifyPass();
   }
+  const { innerAttempt, outerAttempt, pipeI, pipeO, abortState, cut } = verified;
 
   // Campaign 2026-08-03 §P2: the assembled verify's spans. The SYNTHETIC inner
   // pass emits NOTHING — `innerRef === null` means no verify ran at all, and a

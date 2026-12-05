@@ -84,7 +84,7 @@ interface FakeState {
   pickupTags?: Record<string, BatchTag>;
   startAttemptTags?: BatchTag[];
   /** Phase 7.5: captured completeAttempt bodies (for steps[] threading asserts). */
-  completeBodies?: { status: string; steps?: unknown[] }[];
+  completeBodies?: { status: string; steps?: unknown[]; failureReason?: string }[];
   /** Identity for the shared-lock test (which integrator this fake is). */
   integratorId?: string;
   /** Shared single-holder lock (two integrators contend on the same store). */
@@ -103,7 +103,7 @@ interface FakeState {
   heartbeats?: unknown[];
   // ── Group-lane pause-test fakes ──
   /** Forming groups listMergeGroups returns. */
-  formingGroups?: { id: string }[];
+  formingGroups?: { id: string; createdAt?: string }[];
   /** Members getMergeGroup returns for the forming group. */
   groupMembers?: MergeRequestView[];
   /** Open incidents listMergeIncidents returns (drives recovery + the lock).
@@ -286,7 +286,7 @@ function makeFakeClient(state: FakeState): PmClient {
     },
     async completeAttempt(
       attemptId: string,
-      body: { status: string; steps?: unknown[] },
+      body: { status: string; steps?: unknown[]; failureReason?: string },
     ): Promise<MergeAttemptView> {
       const att = state.attempts.find((a) => a.id === attemptId);
       if (!att) throw new PmApiError(404, "NOT_FOUND", "no attempt");
@@ -294,7 +294,11 @@ function makeFakeClient(state: FakeState): PmClient {
       att.completedAt = nowIso();
       state.calls.push(`completeAttempt:${body.status}`);
       if (state.completeBodies)
-        state.completeBodies.push({ status: body.status, steps: body.steps });
+        state.completeBodies.push({
+          status: body.status,
+          steps: body.steps,
+          failureReason: body.failureReason,
+        });
       return att;
     },
     async landMergeRequest(id: string, landedSha: string): Promise<MergeRequestView> {
@@ -3487,6 +3491,245 @@ describe.skipIf(!GIT_AVAILABLE)("runBatchOnce (real git + fake PM)", () => {
     expect(state.calls).not.toContain("markGroupIntegrating");
     expect(state.incidentListFilters?.[0]).toEqual({ state: "open", type: "orphaned_inner" });
   });
+
+  // ───────────────────────────────────────────────────────────────────
+  // FIFO between groups and single requests (bug 01M92EYK13NCBH6MMJ7X7BYH6E;
+  // its inverse 01M3PNNTEZ7GCDSYR0930AM8SW, singles starved by groups, must not
+  // return). A group's place is createdAt, a single's enqueuedAt.
+  // ───────────────────────────────────────────────────────────────────
+
+  const ago = (ms: number): string => new Date(Date.now() - ms).toISOString();
+
+  it("FIFO: a batch admits only singles older than the oldest forming group, then drains", async () => {
+    const root = path.join(tmpRoot, "wt-fifo-batch");
+    const older = makeRequest({
+      id: "req-old",
+      branch: "feature/clean",
+      verifyCmd: "echo ok",
+      enqueuedAt: ago(3000),
+    });
+    const younger = makeRequest({
+      id: "req-young",
+      branch: "feature/clean2",
+      verifyCmd: "echo ok",
+      enqueuedAt: ago(1000),
+    });
+    const state: FakeState = {
+      requests: [older, younger],
+      attempts: [],
+      lockHeld: false,
+      calls: [],
+      formingGroups: [{ id: "grp-mid", createdAt: ago(2000) }],
+    };
+    const deps = await groupDepsFor(state, root);
+
+    const outcome = await runBatchOnce(deps);
+
+    expect(outcome.kind).toBe("drained");
+    expect(older.status).toBe("landed");
+    // The single younger than the group waits for it.
+    expect(younger.status).toBe("queued");
+    expect(state.calls.filter((c) => c === "pickup").length).toBe(1);
+  }, 20_000);
+
+  it("FIFO: the group lane yields to an older queued single (no lock, no pickup)", async () => {
+    const root = path.join(tmpRoot, "wt-fifo-yield");
+    const state: FakeState = {
+      requests: [makeRequest({ id: "req-first", branch: "feature/clean", enqueuedAt: ago(3000) })],
+      attempts: [],
+      lockHeld: false,
+      calls: [],
+      formingGroups: [{ id: "grp-later", createdAt: ago(1000) }],
+      groupMembers: [makeRequest({ id: "gm-later", branch: "feature/clean" })],
+      openIncidents: [],
+    };
+    const deps = await groupDepsFor(state, root);
+
+    const outcome = await runGroupLaneOnce(deps);
+
+    expect(outcome.kind).toBe("no_group");
+    expect(state.calls).not.toContain("acquireLock");
+    expect(state.calls).not.toContain("getMergeGroup");
+  });
+
+  it("FIFO, the other order: an older group goes first and the batch starts nothing (singles are not starved: they are only younger)", async () => {
+    const root = path.join(tmpRoot, "wt-fifo-group-first");
+    const single = makeRequest({
+      id: "req-after",
+      branch: "feature/clean",
+      verifyCmd: "echo ok",
+      enqueuedAt: ago(1000),
+    });
+    const state: FakeState = {
+      requests: [single],
+      attempts: [],
+      lockHeld: false,
+      calls: [],
+      formingGroups: [{ id: "grp-first", createdAt: ago(3000) }],
+      groupMembers: [makeRequest({ id: "gm-first", branch: "feature/clean" })],
+      openIncidents: [],
+    };
+    const deps = await groupDepsFor(state, root);
+
+    // The group lane does not yield to a younger single: it takes the group.
+    await runGroupLaneOnce(deps).catch(() => undefined);
+    expect(state.calls).toContain("getMergeGroup");
+    // The batch lane leaves the younger single for after the group.
+    state.calls.length = 0;
+    const outcome = await runBatchOnce(deps);
+    expect(outcome.kind).toBe("idle");
+    expect(single.status).toBe("queued");
+    expect(state.calls).not.toContain("acquireLock");
+    // Once the group has left `forming`, the single is admitted (no starvation).
+    state.formingGroups = [];
+    const after = await runBatchOnce(deps);
+    expect(after.kind).toBe("drained");
+    expect(single.status).toBe("landed");
+  }, 20_000);
+
+  // ───────────────────────────────────────────────────────────────────
+  // A verify the machine queue never admitted (note 01M91QWVQV2QQAK13CV8E6PWH3):
+  // re-run in place on its own schedule, never a verdict on the tips.
+  // ───────────────────────────────────────────────────────────────────
+
+  const notAdmittedResult = (logPath: string, exit = 76) => ({
+    exitCode: exit,
+    signal: null,
+    timedOut: false,
+    stdout: "",
+    stderr: `machine-queue: QUEUE STALLED: no job ran\nverify-verdict: FAIL kind=infra phase machine-queue: not admitted, exit ${exit}\n`,
+    durationMs: 0,
+    logPath,
+  });
+  // The first `failFirst` runVerify calls are not admitted; later ones run for real.
+  const notAdmittedFactory =
+    (failFirst: number, counter: { n: number }, exit = 76) =>
+    (p: string): GitOps => {
+      const real = createGitOps(simpleGit(p));
+      return {
+        ...real,
+        async runVerify(cmd, timeoutMs, runOpts) {
+          counter.n += 1;
+          if (counter.n <= failFirst) return notAdmittedResult(runOpts.logPath, exit);
+          return real.runVerify(cmd, timeoutMs, runOpts);
+        },
+      };
+    };
+  const recordingLedger = () => {
+    const recorded: string[] = [];
+    return {
+      recorded,
+      ledger: { lookup: () => undefined, record: async (k: string) => void recorded.push(k) },
+    };
+  };
+
+  it("not admitted twice, then admitted → lands; each wait is a failed attempt naming the retry; the transient budget is untouched", async () => {
+    const root = path.join(tmpRoot, "wt-na-lands");
+    const req = makeRequest({ id: "req-na1", branch: "feature/clean", verifyCmd: "echo ok" });
+    const state: FakeState = {
+      requests: [req],
+      attempts: [],
+      lockHeld: false,
+      calls: [],
+      completeBodies: [],
+    };
+    const counter = { n: 0 };
+    const deps = await depsFor(state, {
+      worktreeRoot: root,
+      gitOpsFactory: notAdmittedFactory(2, counter),
+    });
+    deps.maxVerifyRetries = 0; // a transient retry would be refused: the not-admitted retries are their own budget
+    deps.notAdmittedBackoffMs = [5, 5, 5];
+
+    const outcome = await runBatchOnce(deps);
+
+    expect(outcome.kind).toBe("drained");
+    expect(req.status).toBe("landed");
+    expect(counter.n).toBe(3);
+    expect(state.calls.filter((c) => c === "startAttempt").length).toBe(3);
+    const failed = state
+      .completeBodies!.filter((b) => b.status === "failed")
+      .map((b) => b.failureReason);
+    expect(failed).toEqual([
+      "machine queue did not admit the verify (exit 76); nothing ran; retry 1/3 in 0 s",
+      "machine queue did not admit the verify (exit 76); nothing ran; retry 2/3 in 0 s",
+    ]);
+  }, 20_000);
+
+  it("never admitted → rejected after the schedule (4 runs), and the tip is NOT recorded as rejected", async () => {
+    const root = path.join(tmpRoot, "wt-na-cap");
+    const req = makeRequest({ id: "req-na2", branch: "feature/clean", verifyCmd: "echo ok" });
+    const state: FakeState = { requests: [req], attempts: [], lockHeld: false, calls: [] };
+    const counter = { n: 0 };
+    const deps = await depsFor(state, {
+      worktreeRoot: root,
+      gitOpsFactory: notAdmittedFactory(99, counter, 75),
+    });
+    deps.notAdmittedBackoffMs = [5, 5, 5];
+    const { recorded, ledger } = recordingLedger();
+    deps.rejectedTips = ledger;
+
+    const outcome = await runBatchOnce(deps);
+
+    expect(outcome.kind).toBe("drained");
+    expect(req.status).toBe("rejected");
+    expect(counter.n).toBe(4);
+    expect(req.rejectReason).toContain("phase machine-queue: not admitted, exit 75");
+    expect(recorded).toEqual([]);
+  }, 20_000);
+
+  it("the verdict line with a code that is not the queue's (2 = usage) is a real failure: no retry", async () => {
+    const root = path.join(tmpRoot, "wt-na-usage");
+    const req = makeRequest({ id: "req-na3", branch: "feature/clean", verifyCmd: "echo ok" });
+    const state: FakeState = { requests: [req], attempts: [], lockHeld: false, calls: [] };
+    const counter = { n: 0 };
+    const deps = await depsFor(state, {
+      worktreeRoot: root,
+      gitOpsFactory: notAdmittedFactory(99, counter, 2),
+    });
+    deps.notAdmittedBackoffMs = [5, 5, 5];
+
+    await runBatchOnce(deps);
+
+    expect(req.status).toBe("rejected");
+    expect(counter.n).toBe(1);
+  }, 20_000);
+
+  it("unchanged: a normal passing verify lands on one attempt and a normal failing one is rejected on one attempt", async () => {
+    const root = path.join(tmpRoot, "wt-na-normal");
+    const pass = makeRequest({
+      id: "req-pass",
+      branch: "feature/clean",
+      verifyCmd: "echo ok",
+      enqueuedAt: ago(2000),
+    });
+    const fail = makeRequest({
+      id: "req-fail",
+      branch: "feature/badtest",
+      verifyCmd: "exit 1",
+      enqueuedAt: ago(1000),
+    });
+    const state: FakeState = {
+      requests: [pass, fail],
+      attempts: [],
+      lockHeld: false,
+      calls: [],
+      completeBodies: [],
+    };
+    const deps = await depsFor(state, { worktreeRoot: root });
+    deps.notAdmittedBackoffMs = [5, 5, 5];
+    const { recorded, ledger } = recordingLedger();
+    deps.rejectedTips = ledger;
+
+    await runBatchOnce(deps);
+
+    expect(pass.status).toBe("landed");
+    expect(fail.status).toBe("rejected");
+    expect(state.calls.filter((c) => c === "startAttempt").length).toBe(2);
+    expect(state.completeBodies!.map((b) => b.status).sort()).toEqual(["failed", "passed"]);
+    // A real failure on these tips is still a verdict: its unchanged resubmission is refused.
+    expect(recorded.length).toBe(1);
+  }, 20_000);
 
   // ───────────────────────────────────────────────────────────────────
   // Step 12: heartbeat payload + fire-and-forget.

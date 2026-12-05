@@ -16,7 +16,7 @@
 import { UNBOUNDED_HOST_SLOTS } from "../src/host-slot.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { simpleGit, type SimpleGit } from "simple-git";
@@ -91,7 +91,7 @@ interface FakePm {
   /** §S1: make every status read fail, to exercise the fail-open branch. */
   getRequestThrows?: boolean;
   /** Phase 7.5 Step 7: captured completeAttempt bodies (steps[] M1 assertion). */
-  completeBodies?: { status: string; steps?: unknown[] }[];
+  completeBodies?: { status: string; steps?: unknown[]; failureReason?: string }[];
   /** P3 legibility: captured merge_rejection task comments (choke-point assertion). */
   taskComments?: {
     taskId: string;
@@ -165,7 +165,7 @@ function makeFakePm(state: FakePm): GroupIntegrationDeps["pmClient"] {
     },
     async completeAttempt(
       attemptId: string,
-      body: { status: string; steps?: unknown[] },
+      body: { status: string; steps?: unknown[]; failureReason?: string },
     ): Promise<MergeAttemptView> {
       const att = state.attempts.find((a) => a.id === attemptId);
       if (!att) throw new Error(`no attempt ${attemptId}`);
@@ -173,7 +173,11 @@ function makeFakePm(state: FakePm): GroupIntegrationDeps["pmClient"] {
       att.completedAt = nowIso();
       state.calls.push(`completeAttempt:${body.status}`);
       if (state.completeBodies)
-        state.completeBodies.push({ status: body.status, steps: body.steps });
+        state.completeBodies.push({
+          status: body.status,
+          steps: body.steps,
+          failureReason: body.failureReason,
+        });
       return att;
     },
     // ── Phase 7.5 Step 6 verify-cache (per-repo). MISS always (returns null), so
@@ -978,6 +982,53 @@ describe.skipIf(!GIT_AVAILABLE)("runGroupIntegration (real two-repo)", () => {
     expect(r.kind).toBe("rejected");
     expect(ledger.keys()).toEqual([]);
   }, 40_000);
+
+  // ── 3g. a pass the machine queue never admitted is re-run, never a verdict ──
+  // A verify that is not admitted on its first `k` runs (a counter file), then passes.
+  const notAdmittedFirst = (k: number, counter: string): string =>
+    `node -e "const fs=require('fs');const f=process.argv[1];const n=(fs.existsSync(f)?+fs.readFileSync(f,'utf8'):0)+1;fs.writeFileSync(f,String(n));if(n<=${k}){console.error('verify-verdict: FAIL kind=infra phase machine-queue: not admitted, exit 76');process.exit(76)}" "${counter}"`;
+  const runs = (counter: string): number => Number(readFileSync(counter, "utf8"));
+
+  it("an outer verify not admitted once is re-run with fresh attempts, and the group is ready to land", async () => {
+    const counter = path.join(tmpRoot, "na-group-once.txt");
+    const state = makeGroupState({
+      inner: { verifyCmd: "echo inner-ok" },
+      outer: { verifyCmd: notAdmittedFirst(1, counter) },
+    });
+    const outcome = await runGroupIntegration(
+      { id: "grp-3g1", members: state.group.members },
+      depsFor(state, { notAdmittedBackoffMs: [5, 5, 5] }),
+    );
+    expect(outcome.kind).toBe("ready_to_land");
+    expect(runs(counter)).toBe(2);
+    expect(state.calls.filter((c) => c === "startAttempt:req-outer")).toHaveLength(2);
+    expect(state.calls.filter((c) => c === "startAttempt:req-inner")).toHaveLength(2);
+    expect(state.completeBodies?.map((b) => b.failureReason)).toEqual([
+      "machine queue did not admit the verify (exit 76); nothing ran; retry 1/3 in 0 s",
+      "machine queue did not admit the verify (exit 76); nothing ran; retry 1/3 in 0 s",
+    ]);
+    expect(state.calls).not.toContain("rejectGroup");
+    if (outcome.kind === "ready_to_land") outcome.assembled.release();
+  }, 60_000);
+
+  it("a group never admitted is rejected after the schedule (4 passes) as infra: nothing recorded", async () => {
+    const counter = path.join(tmpRoot, "na-group-never.txt");
+    const ledger = memoryLedger();
+    const state = makeGroupState({
+      inner: { verifyCmd: "echo inner-ok" },
+      outer: { verifyCmd: notAdmittedFirst(99, counter) },
+    });
+    const outcome = await runGroupIntegration(
+      { id: "grp-3g2", members: state.group.members },
+      depsFor(state, { notAdmittedBackoffMs: [5, 5, 5], rejectedTips: ledger }),
+    );
+    expect(outcome.kind).toBe("rejected");
+    expect(runs(counter)).toBe(4);
+    expect(state.rejectPayload?.reason).toBe(
+      "assembled verify failed: outer phase machine-queue: not admitted, exit 76",
+    );
+    expect(ledger.keys()).toEqual([]);
+  }, 60_000);
 
   // ── 4. concurrent verify overlap ──
   it("concurrent verify overlap: inner + outer verify windows intersect (AND runs them in parallel)", async () => {
