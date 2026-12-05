@@ -1,13 +1,13 @@
 import { spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
-import { copyFile, mkdir, open, readFile, rm, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { copyFile, mkdir, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { SimpleGit } from "simple-git";
 import { createHeadTailCapture } from "./capture.js";
 import { killTree } from "./kill-tree.js";
 import type { Logger } from "./logger.js";
 import { sweepUndeclaredNestedRepos } from "./nested-repo-sweep.js";
+import { buildCleanArgs } from "./worktree.js";
 
 async function pathExistsLocal(p: string): Promise<boolean> {
   try {
@@ -433,13 +433,12 @@ export interface GitOps {
    * (not merely the committed gitlink SHA). Requires `sha`'s objects present in
    * THIS store (the §5.2 step-7 `fetchFromPath`).
    *
-   * Mechanism (empirically confirmed on win32 — see group-assembly.test.ts):
-   * `git read-tree --prefix=<gitlinkPath>/ <sha>` into a SEPARATE temp index
-   * (via GIT_INDEX_FILE) followed by `git checkout-index -a -f`. A separate
-   * index is REQUIRED: the real index already holds the 160000 gitlink at
-   * `gitlinkPath`, so read-tree-ing the expanded tree into it would collide;
-   * the temp index isolates the expansion and leaves the committed gitlink
-   * intact. checkout-index then writes the blobs to disk under the prefix.
+   * Mechanism: `git read-tree --prefix=<gitlinkPath>/ <sha>` into a temp index
+   * gives the target tree; the overlay's own PERSISTENT index (never the real
+   * one, which holds the 160000 gitlink) then moves to it with
+   * `read-tree --reset -u`, IN PLACE: only changed paths are written, removed
+   * ones deleted, and untracked files obey clean_keep (see the implementation
+   * for what the old rm -rf purge protected and how that still holds).
    *
    * LFS OVERLAY (`innerWorktreePath` opt-in). When the inner repo tracks files
    * via git-lfs, a bare checkout-index would run the LFS smudge filter against
@@ -834,6 +833,88 @@ async function listInitializedSubmodules(repoPath: string): Promise<string[]> {
     .filter((s) => s.length > 0);
 }
 
+// ─── Overlay helpers (materializeSubmoduleWorktree) ───────────────
+
+/** The slot's per-attempt clean arguments (worktree.ts), for a direct spawn. */
+export function buildOverlayCleanArgs(cleanKeep: readonly string[]): string[] {
+  return ["-f", ...buildCleanArgs(cleanKeep)];
+}
+
+/**
+ * The `clean_keep` patterns (slot-root relative) that apply inside the overlay
+ * directory `prefix` (slot-relative, forward slashes), re-anchored to it. Only
+ * a pattern ANCHORED under `prefix` applies: an unanchored one (`build/`,
+ * `*.fdb`) was written for the slot's own tree, and letting it match inside the
+ * overlay would keep engine outputs nobody asked to keep (the overlay was
+ * purged every attempt before 2026-12-05; no list entry changes meaning by
+ * the in-place move). A pattern that keeps `prefix` itself or a parent keeps
+ * the whole directory (null: no clean there).
+ */
+export function overlayCleanKeep(cleanKeep: readonly string[], prefix: string): string[] | null {
+  const out: string[] = [];
+  for (const raw of cleanKeep) {
+    const p = raw.replace(/\\/g, "/");
+    const dirOnly = p.endsWith("/");
+    const body = p.replace(/^\//, "").replace(/\/+$/, "");
+    if (body.length === 0) continue;
+    const anchored = p.startsWith("/") || body.includes("/");
+    if (!anchored) {
+      continue;
+    } else if (prefix === body || prefix.startsWith(`${body}/`)) {
+      return null;
+    } else if (body.startsWith(`${prefix}/`)) {
+      out.push(`/${body.slice(prefix.length + 1)}${dirOnly ? "/" : ""}`);
+    }
+  }
+  return out;
+}
+
+interface OverlayManifest {
+  gitlinkPath: string;
+  sha: string;
+  /** Whether the pass ran with the inner worktree (nested + LFS overlay). */
+  withInner: boolean;
+  nested: string[];
+}
+
+/** The manifest a COMPLETE materialize of `gitlinkPath` wrote last; null otherwise. */
+async function readOverlayManifest(
+  manifestPath: string,
+  gitlinkPath: string,
+): Promise<OverlayManifest | null> {
+  try {
+    const m = JSON.parse(await readFile(manifestPath, "utf8")) as Partial<OverlayManifest>;
+    if (
+      m.gitlinkPath !== gitlinkPath ||
+      !Array.isArray(m.nested) ||
+      typeof m.sha !== "string" ||
+      typeof m.withInner !== "boolean"
+    ) {
+      return null;
+    }
+    return {
+      gitlinkPath: m.gitlinkPath,
+      sha: m.sha,
+      withInner: m.withInner,
+      nested: m.nested.map(String),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** True when `a` and `b` hold the same bytes (size first; a missing file is "different"). */
+async function sameBytes(a: string, b: string): Promise<boolean> {
+  try {
+    const [sa, sb] = await Promise.all([stat(a), stat(b)]);
+    if (sa.size !== sb.size) return false;
+    const [ba, bb] = await Promise.all([readFile(a), readFile(b)]);
+    return ba.equals(bb);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Overlay the REAL Git LFS binaries from `srcRepoPath`'s working tree (which
  * holds correctly-smudged content) over the POINTERS `checkout-index` wrote
@@ -872,6 +953,8 @@ async function overlayLfsReals(srcRepoPath: string, dstRoot: string): Promise<vo
         `materialize: LFS file '${relpath}' in the source worktree '${srcRepoPath}' is an unsmudged pointer — cannot overlay the real binary (is git-lfs configured to smudge in that clone?).`,
       );
     }
+    // Already the real bytes (the in-place overlay kept it): leave its mtime.
+    if (await sameBytes(src, dst)) continue;
     await mkdir(path.dirname(dst), { recursive: true });
     // copyFile overwrites the pointer with the real binary; overwriting an
     // existing file's content preserves its mode. A genuinely missing src
@@ -1538,35 +1621,62 @@ export function createGitOps(git: SimpleGit, opts: GitOpsOptions = {}): GitOps {
     sha: string,
     innerWorktreePath?: string,
   ): Promise<void> {
-    // Expand `sha`'s tree into the working tree at `gitlinkPath` on disk.
-    // Mechanism confirmed on win32: read-tree --prefix into a SEPARATE temp
-    // index (the real index already holds the gitlink at this path, which would
-    // collide), then checkout-index -a -f against that temp index. This writes
-    // the inner blobs under `<gitlinkPath>/` without disturbing the committed
-    // gitlink in HEAD or the real index.
+    // Expand `sha`'s tree into the working tree at `gitlinkPath`, IN PLACE.
+    //
+    // The overlay is invisible to the slot's own index (the path is a committed
+    // 160000 gitlink), so the slot's `reset --hard` + `clean -fdx` never touch
+    // it. It therefore keeps its OWN persistent index per component (the inner
+    // tree, and each nested submodule), under `.git/pm-overlay/<path>/`, and
+    // moves with `read-tree --reset -u`: only paths whose content differs from
+    // what that index recorded are written, paths no longer in the tree are
+    // deleted, nothing else is touched. Then the same clean the slot gets runs
+    // under the overlay: untracked files go unless `clean_keep` keeps them.
+    //
+    // This replaces `rm -rf <gitlinkPath>` + `checkout-index -a -f`, which gave
+    // every inner file a new mtime on every outer attempt (FASTBuild: every
+    // engine object dirty, every dependent library and exe relinked; 2026-12-05).
+    // What the purge protected, and how it still holds:
+    //  (a) files deleted between two inner SHAs must not survive: the one-way
+    //      `read-tree --reset -u` deletes them; a nested submodule that is no
+    //      longer declared is no longer a gitlink, so the clean removes it;
+    //  (b) a stale overlay must not poison later verifies: the clean removes
+    //      everything untracked unless a clean_keep pattern ANCHORED inside the
+    //      overlay keeps it (`rynx/generate/build/`); unanchored patterns are
+    //      the slot's own and do not reach in, so with none the overlay's
+    //      untracked files go every attempt, as they did;
+    //  (c) a pass cut short (kill, throw) must not leave a half-moved overlay
+    //      that the next pass trusts: the manifest is deleted first and written
+    //      last; without it the next pass purges and rebuilds from scratch.
+    // The target is still built by `read-tree --prefix` in the slot's repo (the
+    // outer root's attribute context, as before), into a temp index.
     const topLevel = (await git.revparse(["--show-toplevel"])).trim();
+    const gitDir = (await git.revparse(["--absolute-git-dir"])).trim();
     const overlayRoot = path.join(topLevel, ...gitlinkPath.split("/"));
+    const stateDir = path.join(gitDir, "pm-overlay", gitlinkPath.replace(/[\\/:]/g, "_"));
+    const manifestPath = path.join(stateDir, "manifest.json");
+    const topIndex = path.join(stateDir, "top.index");
+    const nestedIndex = (nested: string): string =>
+      path.join(stateDir, "nested", `${nested.replace(/[\\/:]/g, "_")}.index`);
 
-    // ── PURGE the gitlink path before writing the overlay ──
-    // A previous materialize's overlay here is INVISIBLE to git: the path is a
-    // committed 160000 gitlink, so `git status` reports nothing and the
-    // worktree's per-attempt `reset --hard` + `clean -fdx` never touch it
-    // (confirmed empirically). Without this purge, (a) files deleted between
-    // two materialized inner SHAs would survive (checkout-index -f overwrites
-    // but never deletes), and (b) the stale overlay poisons every later verify
-    // in this slot — e.g. a verify script's `git submodule update --init`
-    // hard-fails on a populated-but-unregistered submodule path. `force: true`
-    // makes the first run (no dir) a no-op. A REAL initialized submodule
-    // checkout here is also safe to remove: its git dir lives under
-    // .git/modules, not inside the path, so a later `submodule update --init`
-    // re-checks-out from the existing module store without recloning.
-    await rm(overlayRoot, { recursive: true, force: true });
+    const previous = await readOverlayManifest(manifestPath, gitlinkPath);
+    await rm(manifestPath, { force: true });
+    // A pass with the other caller shape (nested + LFS overlay or not) left
+    // directories this pass does not own: start over.
+    if (
+      previous === null ||
+      previous.withInner !== (innerWorktreePath !== undefined) ||
+      !(await pathExistsLocal(overlayRoot))
+    ) {
+      await rm(overlayRoot, { recursive: true, force: true });
+      await rm(stateDir, { recursive: true, force: true });
+    }
+    await mkdir(path.join(stateDir, "nested"), { recursive: true });
 
     // ── Nested-submodule prep in the INNER worktree (assembly opt-in) ──
     // `sha`'s tree records the inner repo's own submodules as 160000 gitlink
-    // entries, which checkout-index SKIPS (it writes blobs only) — so without
-    // this step the materialized tree would lack every nested vendored
-    // submodule, and the outer verify could not fetch them itself (the
+    // entries, which the overlay index holds as gitlinks (an empty directory) —
+    // so without this step the materialized tree would lack every nested
+    // vendored submodule, and the outer verify could not fetch them itself (the
     // gitlink path is not a git repo in the outer worktree, and the verify
     // contract forbids `submodule update` there — see
     // docs/integrator-deployment.md §14.8). Initialize them in the inner pool
@@ -1593,85 +1703,109 @@ export function createGitOps(git: SimpleGit, opts: GitOpsOptions = {}): GitOps {
       nestedPaths = await listInitializedSubmodules(innerWorktreePath);
     }
 
+    // When the inner pool worktree is supplied (assembly opt-in), the overlay is
+    // written with GIT_LFS_SKIP_SMUDGE=1, so LFS paths get POINTERS rather than
+    // a smudge against the OUTER LFS endpoint (which lacks the inner's LFS
+    // objects → 404 / "smudge filter lfs failed", exit 128). The real binaries
+    // are overlaid below from the inner worktree. When omitted (recovery
+    // caller), the env is unchanged.
+    const smudgeEnv = innerWorktreePath ? { GIT_LFS_SKIP_SMUDGE: "1" } : {};
+
+    // Target tree: `sha` under the prefix, built in a throwaway index. Direct
+    // spawns, never the shared simple-git instance: simple-git's `.env()` is
+    // STATEFUL and would leak GIT_INDEX_FILE onto every later op.
     const tmpIndex = path.join(
-      topLevel,
-      ".git",
+      gitDir,
       `pm-materialize-index-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     );
-    // NOTE: we spawn git DIRECTLY here rather than via the shared simple-git
-    // instance. simple-git's `.env()` is STATEFUL — it persists GIT_INDEX_FILE
-    // on the instance for ALL subsequent calls (confirmed empirically), which
-    // would leak the throwaway temp index onto the long-lived worktree `git`
-    // and corrupt every later op. A direct spawn scopes the env to exactly
-    // these two commands. (cwd = the worktree top-level.)
-    // When the inner pool worktree is supplied (assembly opt-in), set
-    // GIT_LFS_SKIP_SMUDGE=1 so checkout-index writes LFS POINTERS rather than
-    // invoking the smudge filter against the OUTER LFS endpoint (which lacks the
-    // inner's LFS objects → 404 / "smudge filter lfs failed", exit 128). The real
-    // binaries are overlaid below from the inner worktree. When omitted (recovery
-    // caller), the env is unchanged → byte-identical to before.
-    const env = {
-      ...process.env,
-      GIT_INDEX_FILE: tmpIndex,
-      ...(innerWorktreePath ? { GIT_LFS_SKIP_SMUDGE: "1" } : {}),
-    };
+    let target: string;
     try {
+      const tmpEnv = { ...process.env, GIT_INDEX_FILE: tmpIndex };
       // Forward slash + trailing slash on the prefix (git convention).
-      await runGit(["read-tree", `--prefix=${gitlinkPath}/`, sha], topLevel, env);
-      await runGit(["checkout-index", "-a", "-f"], topLevel, env);
-
-      if (innerWorktreePath) {
-        // ── LFS overlay (opt-in) ──
-        // checkout-index wrote POINTERS for the inner's LFS-tracked files
-        // (smudge was skipped). Overlay the REAL binaries from the inner pool
-        // worktree (which holds the correctly-smudged content at `sha`).
-        await overlayLfsReals(innerWorktreePath, overlayRoot);
-
-        // ── Nested-submodule overlay ──
-        // Export each initialized nested submodule's HEAD tree (== the gitlink
-        // recorded in `sha`, per the `submodule update --init` above) from its
-        // OWN git dir into the overlay — tree-exact, no working-tree junk.
-        // A nested submodule's .git is a FILE (a gitdir pointer into the inner
-        // clone's .git/modules), so the throwaway index lives in tmpdir.
-        // Deeper nesting is covered by its own --recursive enumeration entry;
-        // each level's gitlink entries are skipped by checkout-index exactly
-        // like the top level's.
-        for (const nested of nestedPaths) {
-          const srcRepo = path.join(innerWorktreePath, ...nested.split("/"));
-          const dstDir = path.join(overlayRoot, ...nested.split("/"));
-          const nestedIndex = path.join(
-            tmpdir(),
-            `pm-materialize-nested-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-          );
-          const nestedEnv = {
-            ...process.env,
-            GIT_INDEX_FILE: nestedIndex,
-            GIT_LFS_SKIP_SMUDGE: "1",
-          };
-          try {
-            // checkout-index --prefix requires the destination dir to exist;
-            // forward slashes + trailing slash (git convention, works on win32).
-            await mkdir(dstDir, { recursive: true });
-            await runGit(["read-tree", "HEAD"], srcRepo, nestedEnv);
-            await runGit(
-              ["checkout-index", "-a", "-f", `--prefix=${dstDir.replace(/\\/g, "/")}/`],
-              srcRepo,
-              nestedEnv,
-            );
-          } finally {
-            await rm(nestedIndex, { force: true }).catch(() => {
-              /* best-effort */
-            });
-          }
-          await overlayLfsReals(srcRepo, dstDir);
-        }
-      }
+      await runGit(["read-tree", `--prefix=${gitlinkPath}/`, sha], topLevel, tmpEnv);
+      target = (await runGitCapture(["write-tree"], topLevel, tmpEnv)).stdout.trim();
     } finally {
-      // The temp index is throwaway; remove it (best-effort).
       await rm(tmpIndex, { force: true }).catch(() => {
         /* best-effort */
       });
     }
+    if (!/^[0-9a-f]{40}$/.test(target)) {
+      throw new Error(`materialize: write-tree for ${gitlinkPath} @ ${sha} gave no tree`);
+    }
+
+    // A nested submodule no longer materialized: its index goes; its files are
+    // untracked to the top-level index now and go with the clean below.
+    // (`read-tree --reset -u` overwrites untracked files in its way, so a
+    // missing or stale index never blocks a move: git 2.53, checked.)
+    for (const gone of previous?.nested ?? []) {
+      if (!nestedPaths.includes(gone)) await rm(nestedIndex(gone), { force: true });
+    }
+
+    const topEnv = { ...process.env, GIT_INDEX_FILE: topIndex, ...smudgeEnv };
+    await runGit(["read-tree", "--reset", "-u", target], topLevel, topEnv);
+    // The slot's per-attempt clean, under the overlay (nested submodule
+    // directories are gitlinks in this index: the clean leaves them to their own
+    // pass below). Only clean_keep patterns anchored inside the overlay apply.
+    const topKeep = overlayCleanKeep(opts.cleanKeep ?? [], gitlinkPath);
+    if (topKeep !== null) {
+      await runGit(
+        [
+          "clean",
+          ...buildOverlayCleanArgs(topKeep.map((k) => `/${gitlinkPath}${k}`)),
+          "--",
+          `${gitlinkPath}/`,
+        ],
+        topLevel,
+        topEnv,
+      );
+    }
+
+    if (innerWorktreePath) {
+      // ── LFS overlay (opt-in) ── real binaries over the pointers; a file that
+      // already holds the real bytes is left alone.
+      await overlayLfsReals(innerWorktreePath, overlayRoot);
+      // Record the real binaries' stat in the overlay index (git-lfs's clean
+      // filter maps them back to the committed pointer), so the next pass does
+      // not rewrite them. Efficiency only: without git-lfs they stay stat-dirty
+      // and are rewritten, as before.
+      await runGitCapture(["update-index", "-q", "--refresh"], topLevel, topEnv);
+
+      // ── Nested-submodule overlay ── each initialized nested submodule's HEAD
+      // tree (== the gitlink recorded in `sha`, per `submodule update --init`)
+      // from its OWN git dir, with its own persistent index and the overlay
+      // directory as its work tree (its own attribute context, as before).
+      // Deeper nesting is covered by its own --recursive enumeration entry.
+      for (const nested of nestedPaths) {
+        const srcRepo = path.join(innerWorktreePath, ...nested.split("/"));
+        const dstDir = path.join(overlayRoot, ...nested.split("/"));
+        await mkdir(dstDir, { recursive: true });
+        const nestedGitDir = (
+          await runGitCapture(["rev-parse", "--absolute-git-dir"], srcRepo)
+        ).stdout.trim();
+        const env = {
+          ...process.env,
+          GIT_INDEX_FILE: nestedIndex(nested),
+          GIT_LFS_SKIP_SMUDGE: "1",
+        };
+        const wt = ["--git-dir", nestedGitDir, "--work-tree", dstDir];
+        await runGit([...wt, "read-tree", "--reset", "-u", "HEAD"], dstDir, env);
+        const keep = overlayCleanKeep(opts.cleanKeep ?? [], `${gitlinkPath}/${nested}`);
+        if (keep !== null) {
+          await runGit([...wt, "clean", ...buildOverlayCleanArgs(keep)], dstDir, env);
+        }
+        await overlayLfsReals(srcRepo, dstDir);
+        await runGitCapture([...wt, "update-index", "-q", "--refresh"], dstDir, env);
+      }
+    }
+    await writeFile(
+      manifestPath,
+      JSON.stringify(
+        { gitlinkPath, sha, withInner: innerWorktreePath !== undefined, nested: nestedPaths },
+        null,
+        2,
+      ),
+      "utf8",
+    );
   }
 
   /**
