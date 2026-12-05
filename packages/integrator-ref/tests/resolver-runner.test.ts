@@ -200,6 +200,25 @@ describe("createClaudeResolverRunner (status sentinel protocol)", () => {
     }
   });
 
+  it("8b. the train's lane env never reaches a resolver (its builds are agent builds)", async () => {
+    const body = [
+      `const fs = require("node:fs");`,
+      `fs.writeFileSync(process.env.PM_RESOLUTION_STATUS_PATH, JSON.stringify({ status: "give_up", reason: "lane=" + (process.env.RYNX_MACHINE_QUEUE_LANE ?? "unset") }));`,
+      `process.exit(0);`,
+    ].join("\n");
+    const before = process.env.RYNX_MACHINE_QUEUE_LANE;
+    process.env.RYNX_MACHINE_QUEUE_LANE = "train";
+    try {
+      const { statusPath, runner } = setup({ scriptBody: body });
+      const result = await runner.run(baseInput(statusPath));
+      expect(result.kind).toBe("give_up");
+      if (result.kind === "give_up") expect(result.reason).toBe("lane=unset");
+    } finally {
+      if (before === undefined) delete process.env.RYNX_MACHINE_QUEUE_LANE;
+      else process.env.RYNX_MACHINE_QUEUE_LANE = before;
+    }
+  });
+
   it("9. timeout precedence: writes complete THEN sleeps past the budget ⇒ incomplete{timeout}", async () => {
     // The child writes a `complete` sentinel immediately, then blocks well past
     // the tiny budget. Timeout MUST win over the sentinel.

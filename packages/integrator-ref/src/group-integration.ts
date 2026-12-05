@@ -558,18 +558,18 @@ function groupNotAdmitted(v: {
   pipeO: PipelineResult;
   abortState: GroupAbortState;
   cut: { by: "inner" | "outer" | null };
-}): number | null {
+}): { exit: number; inner: boolean; outer: boolean } | null {
   if (v.abortState.reason !== null) return null;
-  const own: PipelineResult[] = [];
-  if (v.pipeI.outcome === "fail" && v.cut.by !== "outer") own.push(v.pipeI);
-  if (v.pipeO.outcome === "fail" && v.cut.by !== "inner") own.push(v.pipeO);
+  const inner = v.pipeI.outcome === "fail" && v.cut.by !== "outer";
+  const outer = v.pipeO.outcome === "fail" && v.cut.by !== "inner";
   let exit: number | null = null;
-  for (const r of own) {
+  for (const r of [inner ? v.pipeI : null, outer ? v.pipeO : null]) {
+    if (r === null) continue;
     const e = notAdmittedExit((r.failingStep ?? r.steps[0]).verify);
     if (e === null) return null;
     exit ??= e;
   }
-  return exit;
+  return exit === null ? null : { exit, inner, outer };
 }
 
 function recordRepoVerify(
@@ -1571,20 +1571,27 @@ export async function runGroupIntegration(
   };
   let verified = await verifyPass();
   for (let retry = 1; ; retry++) {
-    const exit = groupNotAdmitted(verified);
-    if (exit === null || retry > notAdmittedSchedule.length) break;
+    const na = groupNotAdmitted(verified);
+    if (na === null || retry > notAdmittedSchedule.length) break;
     const backoffMs = notAdmittedSchedule[retry - 1];
-    const reason = notAdmittedRetryReason(exit, retry, notAdmittedSchedule.length, backoffMs);
+    const reason = notAdmittedRetryReason(na.exit, retry, notAdmittedSchedule.length, backoffMs);
     if (innerRef !== null) {
       recordRepoVerify(phases, verified.pipeI, "inner", innerMember.id, verified.innerAttempt.id);
     }
     recordRepoVerify(phases, verified.pipeO, "outer", outerMember.id, verified.outerAttempt.id);
-    for (const attemptId of [verified.innerAttempt.id, verified.outerAttempt.id]) {
-      await pmClient.completeAttempt(attemptId, {
-        status: "failed",
-        failureCategory: "other",
-        failureReason: reason,
-      });
+    // The repo the queue did not admit is `failed` with the reason; its sibling
+    // (passed, stopped by the infra cut, or the synthetic inner) is `cancelled`,
+    // the same truthful split as the reject path below.
+    for (const [attemptId, notAdmitted] of [
+      [verified.innerAttempt.id, na.inner],
+      [verified.outerAttempt.id, na.outer],
+    ] as const) {
+      await pmClient.completeAttempt(
+        attemptId,
+        notAdmitted
+          ? { status: "failed", failureCategory: "other", failureReason: reason }
+          : { status: "cancelled" },
+      );
     }
     logger.warn(
       { groupId: group.id, retry, backoffMs },

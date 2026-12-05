@@ -1003,10 +1003,15 @@ describe.skipIf(!GIT_AVAILABLE)("runGroupIntegration (real two-repo)", () => {
     expect(runs(counter)).toBe(2);
     expect(state.calls.filter((c) => c === "startAttempt:req-outer")).toHaveLength(2);
     expect(state.calls.filter((c) => c === "startAttempt:req-inner")).toHaveLength(2);
-    expect(state.completeBodies?.map((b) => b.failureReason)).toEqual([
-      "machine queue did not admit the verify (exit 76); nothing ran; retry 1/3 in 0 s",
-      "machine queue did not admit the verify (exit 76); nothing ran; retry 1/3 in 0 s",
+    // Pass 1: the outer (not admitted) failed with the reason; the inner (it passed) cancelled.
+    const pass1 = state.attempts.filter((x) => x.status !== "running");
+    expect(pass1.map((x) => [x.requestId, x.status]).sort()).toEqual([
+      ["req-inner", "cancelled"],
+      ["req-outer", "failed"],
     ]);
+    expect(
+      state.completeBodies?.filter((b) => b.status === "failed").map((b) => b.failureReason),
+    ).toEqual(["machine queue did not admit the verify (exit 76); nothing ran; retry 1/3 in 0 s"]);
     expect(state.calls).not.toContain("rejectGroup");
     if (outcome.kind === "ready_to_land") outcome.assembled.release();
   }, 60_000);
