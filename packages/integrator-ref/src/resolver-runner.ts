@@ -156,6 +156,10 @@ export function createClaudeResolverRunner(cfg: {
         // shell-quoting simple and command-agnostic for `resolver.command`
         // overrides.
         const env: NodeJS.ProcessEnv = { ...process.env };
+        // The lane env marks the daemon's VERIFIES as the train's in the host's
+        // machine queue (lanes.json); a resolver is agent work, so its builds
+        // queue as agent builds and never ride the train's precedence.
+        delete env.RYNX_MACHINE_QUEUE_LANE;
         if (input.budget.tokenBudget !== undefined) {
           env.PM_RESOLVER_TOKEN_BUDGET = String(input.budget.tokenBudget);
         }
