@@ -121,6 +121,7 @@ describe.skipIf(!hasGit())("rebaseOnto rejectMergeCommits (real git)", () => {
 
   it("a branch with a merge commit is rejected before the rebase, naming the merge", async () => {
     const { ops, git } = await slot("s-merged");
+    const before = (await git.revparse(["HEAD"])).trim();
     const r = await ops.rebaseOnto(mainSha, "feature/merged", { rejectMergeCommits: true });
     expect(r.ok).toBe(false);
     if (r.ok) return;
@@ -128,9 +129,10 @@ describe.skipIf(!hasGit())("rebaseOnto rejectMergeCommits (real git)", () => {
     expect(r.conflictingFiles).toEqual([]);
     expect(r.stderr).toBe(mergeCommitRejectionReason([mergeSha]));
     expect(r.checkedOutSha).toBe(mergeSha);
-    // No rebase was started: nothing in progress, HEAD still the candidate.
-    expect((await git.revparse(["HEAD"])).trim()).toBe(mergeSha);
-    expect((await git.status()).current).not.toBe("HEAD");
+    // Refused before any replay: the slot was never moved (the candidate is
+    // replayed in the rebase scratch, never checked out in the slot).
+    expect((await git.revparse(["HEAD"])).trim()).toBe(before);
+    expect((await git.status()).isClean()).toBe(true);
   });
 
   it("merging main INTO the branch counts: the sync merge is rejected", async () => {

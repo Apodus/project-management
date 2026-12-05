@@ -1123,6 +1123,106 @@ export function createGitOps(git: SimpleGit, opts: GitOpsOptions = {}): GitOps {
     return (await git.revparse(["HEAD"])).trim();
   }
 
+  /**
+   * Resolve a worker-supplied branch to the commit `checkoutForReplay` would
+   * check out (remote-first, fail-open to the bare name; see the stale-local-
+   * branch note there), WITHOUT checking anything out.
+   */
+  async function resolveForReplay(branch: string): Promise<string> {
+    const remoteRef = `${gitRemote}/${branch}`;
+    let ref = branch;
+    try {
+      await git.revparse(["--verify", `${remoteRef}^{commit}`]);
+      ref = remoteRef;
+    } catch {
+      /* no remote-tracking ref — fall back to the bare name */
+    }
+    let sha = "";
+    try {
+      sha = (await git.revparse(["--verify", `${ref}^{commit}`])).trim();
+    } catch (err) {
+      // The request fault the in-slot `git checkout` used to raise (pathspec
+      // did not match): name the ref, so the reject says what was missing.
+      throw new Error(
+        `rebaseOnto: ref '${branch}' did not match any commit (no ${remoteRef}, no local branch): ${errText(err)}`,
+      );
+    }
+    if (!/^[0-9a-f]{40}$/.test(sha)) {
+      throw new Error(`rebaseOnto: ref '${branch}' did not resolve to a commit`);
+    }
+    return sha;
+  }
+
+  /**
+   * The slot's REBASE SCRATCH: a sparse worktree of the slot's own repository
+   * (shared objects and refs) where the candidate is replayed, so the slot's
+   * working tree never holds the candidate's unrebased tip.
+   *
+   * Why (2026-12-05, attempts 01M93C15/01M93GCE/01M93KVT/01M93P9G): checking
+   * the tip out in the slot rewrote every file that differs between the
+   * candidate's (older) base and main back to old content, and the rebase
+   * rewrote them forward. Same bytes as before, new mtimes: MSBuild recompiled
+   * ~660 TUs and 18 PCHs per inner attempt (737-788 s against 74.5 s).
+   *
+   * Sparse to `.gitattributes` only: a clean rebase writes nothing else; a
+   * conflicting one materializes only the conflicted paths. Always DETACHED (a
+   * branch checked out here would make `checkout -B <branch>` in the slot fail).
+   * A sibling of the slot, never inside it: the nested-repo sweep would delete
+   * it, and worktree-pool's gc only removes `<name>-<digits>`. Self-heals: a
+   * missing/foreign scratch (slot repaired = new repository) is recreated, and
+   * a rebase a kill left in progress is aborted.
+   */
+  const REBASE_SCRATCH_SUFFIX = ".rebase-scratch";
+  // LFS: the scratch never smudges (nothing it writes is read; the slot's own
+  // reset smudges as before).
+  const scratchEnv = (): NodeJS.ProcessEnv => ({ ...process.env, GIT_LFS_SKIP_SMUDGE: "1" });
+
+  function samePath(a: string, b: string): boolean {
+    const norm = (p: string): string => path.resolve(p).replace(/\\/g, "/").toLowerCase();
+    return norm(a) === norm(b);
+  }
+
+  async function ensureRebaseScratch(): Promise<string> {
+    const topLevel = (await git.revparse(["--show-toplevel"])).trim();
+    const dir = `${topLevel}${REBASE_SCRATCH_SUFFIX}`;
+    const env = scratchEnv();
+    const common = (
+      await git.raw(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    ).trim();
+    if (await pathExistsLocal(path.join(dir, ".git"))) {
+      const c = await runGitCapture(
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        dir,
+        env,
+      );
+      if (c.code === 0 && samePath(c.stdout.trim(), common)) {
+        const gd = await runGitCapture(
+          ["rev-parse", "--path-format=absolute", "--git-dir"],
+          dir,
+          env,
+        );
+        const gitDir = gd.stdout.trim();
+        if (
+          (await pathExistsLocal(path.join(gitDir, "rebase-merge"))) ||
+          (await pathExistsLocal(path.join(gitDir, "rebase-apply")))
+        ) {
+          // A kill mid-rebase. `--quit` if `--abort` cannot restore (both only
+          // touch the scratch; the next checkout --force resets its tree).
+          const ab = await runGitCapture(["rebase", "--abort"], dir, env);
+          if (ab.code !== 0) await runGitCapture(["rebase", "--quit"], dir, env);
+        }
+        return dir;
+      }
+    }
+    await rm(dir, { recursive: true, force: true });
+    await runGit(["worktree", "prune"], topLevel, env);
+    await runGit(["worktree", "add", "--detach", "--no-checkout", dir, "HEAD"], topLevel, env);
+    await runGit(["sparse-checkout", "set", "--no-cone", ".gitattributes"], dir, env);
+    await runGit(["read-tree", "HEAD"], dir, env);
+    await runGit(["reset", "--hard", "-q", "HEAD"], dir, env);
+    return dir;
+  }
+
   async function rebaseOnto(
     base: string,
     branch: string,
@@ -1133,23 +1233,21 @@ export function createGitOps(git: SimpleGit, opts: GitOpsOptions = {}): GitOps {
     // on the long-lived Windows daemon that path can consult an inherited/
     // missing repository hint and fail as `fatal: 'undefined' does not appear
     // to be a git repository`, even though the object is present and a direct
-    // reset to it succeeds. Detach at the already-checked-out pool base first,
-    // then materialize the exact object without any remote/ref inference.
+    // reset to it succeeds. The exact object is used, no remote/ref inference.
     //
-    // Branch-only requests go through checkoutForReplay (remote-first — see the
-    // stale-local-branch note there). Group binding prefers commitSha, so pinned
-    // atomic members take this exact-object path.
+    // Branch-only requests resolve remote-first (stale-local-branch note on
+    // checkoutForReplay) and end with the local branch at the result, as before.
     let checkedOut: string;
+    let attachBranch: string | null = null;
     if (/^[0-9a-f]{40}$/i.test(branch)) {
       const pinned = (await git.revparse(["--verify", `${branch}^{commit}`])).trim();
       if (!/^[0-9a-f]{40}$/.test(pinned)) {
         throw new Error(`rebaseOnto: pinned ref ${branch} did not resolve to a commit`);
       }
-      await git.raw(["checkout", "--detach", "HEAD"]);
-      await git.reset(["--hard", pinned]);
       checkedOut = pinned;
     } else {
-      checkedOut = await checkoutForReplay(branch);
+      checkedOut = await resolveForReplay(branch);
+      attachBranch = branch;
     }
     if (rebaseOpts.rejectMergeCommits) {
       // The rebase below flattens merges, so after it no merge commit is left to
@@ -1169,31 +1267,44 @@ export function createGitOps(git: SimpleGit, opts: GitOpsOptions = {}): GitOps {
         };
       }
     }
-    try {
-      await git.raw([...COMMIT_IDENTITY_ARGS, "rebase", base]);
-      const treeSha = (await git.revparse(["HEAD"])).trim();
-      // The tree a verify will follow: the retired submodule may only now stop being declared.
-      await sweepNestedRepos();
-      return { ok: true, treeSha, checkedOutSha: checkedOut };
-    } catch (err) {
-      let conflictingFiles: string[] = [];
-      try {
-        const diff = await git.raw(["diff", "--name-only", "--diff-filter=U"]);
-        conflictingFiles = diff
-          .split("\n")
-          .map((s) => s.trim())
-          .filter((s) => s.length > 0);
-      } catch {
-        /* ignore — best-effort conflict-file capture */
-      }
-      try {
-        await git.rebase(["--abort"]);
-      } catch {
-        /* ignore — abort may itself fail on a corrupt state */
-      }
-      await sweepNestedRepos();
-      return { ok: false, conflictingFiles, stderr: errText(err), checkedOutSha: checkedOut };
+    // Replay in the scratch; the slot is not touched until the result is known.
+    const scratch = await ensureRebaseScratch();
+    const env = scratchEnv();
+    const co = await runGitCapture(["checkout", "--detach", "--force", checkedOut], scratch, env);
+    if (co.code !== 0) {
+      throw new Error(`rebaseOnto: checkout of ${checkedOut} failed: ${co.stderr.trim()}`);
     }
+    const rb = await runGitCapture([...COMMIT_IDENTITY_ARGS, "rebase", base], scratch, env);
+    if (rb.code !== 0) {
+      const uu = await runGitCapture(["diff", "--name-only", "--diff-filter=U"], scratch, env);
+      const conflictingFiles = uu.stdout
+        .split("\n")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      await runGitCapture(["rebase", "--abort"], scratch, env);
+      // Drop the conflicted paths the merge materialized outside the sparse set.
+      await runGitCapture(["sparse-checkout", "reapply"], scratch, env);
+      return {
+        ok: false,
+        conflictingFiles,
+        stderr: [rb.stderr.trim(), rb.stdout.trim()].filter((s) => s.length > 0).join("\n"),
+        checkedOutSha: checkedOut,
+      };
+    }
+    const result = (await runGitCapture(["rev-parse", "HEAD"], scratch, env)).stdout.trim();
+    if (!/^[0-9a-f]{40}$/.test(result)) {
+      throw new Error(`rebaseOnto: scratch HEAD after rebase is not a commit: ${result}`);
+    }
+    // ONE tree move in the slot: from wherever it is to the result, writing only
+    // paths whose content differs. Detach first (writes nothing) so the reset
+    // does not drag local main along; a branch request then attaches its local
+    // branch at the result, the end state the in-slot rebase used to leave.
+    await git.raw(["checkout", "--detach"]);
+    await git.reset(["--hard", result]);
+    if (attachBranch !== null) await git.raw(["checkout", "-B", attachBranch]);
+    // The tree a verify will follow: the retired submodule may only now stop being declared.
+    await sweepNestedRepos();
+    return { ok: true, treeSha: result, checkedOutSha: checkedOut };
   }
 
   async function revert(sha: string): Promise<RevertResult> {
