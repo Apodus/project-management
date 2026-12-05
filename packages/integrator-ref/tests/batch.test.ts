@@ -103,7 +103,7 @@ interface FakeState {
   heartbeats?: unknown[];
   // ── Group-lane pause-test fakes ──
   /** Forming groups listMergeGroups returns. */
-  formingGroups?: { id: string }[];
+  formingGroups?: { id: string; createdAt?: string }[];
   /** Members getMergeGroup returns for the forming group. */
   groupMembers?: MergeRequestView[];
   /** Open incidents listMergeIncidents returns (drives recovery + the lock).
@@ -3493,11 +3493,104 @@ describe.skipIf(!GIT_AVAILABLE)("runBatchOnce (real git + fake PM)", () => {
   });
 
   // ───────────────────────────────────────────────────────────────────
-  // A verify the machine queue never admitted (note 01M91QWVQV2QQAK13CV8E6PWH3):
-  // re-run in place on its own schedule, never a verdict on the tips.
+  // FIFO between groups and single requests (bug 01M92EYK13NCBH6MMJ7X7BYH6E;
+  // its inverse 01M3PNNTEZ7GCDSYR0930AM8SW, singles starved by groups, must not
+  // return). A group's place is createdAt, a single's enqueuedAt.
   // ───────────────────────────────────────────────────────────────────
 
   const ago = (ms: number): string => new Date(Date.now() - ms).toISOString();
+
+  it("FIFO: a batch admits only singles older than the oldest forming group, then drains", async () => {
+    const root = path.join(tmpRoot, "wt-fifo-batch");
+    const older = makeRequest({
+      id: "req-old",
+      branch: "feature/clean",
+      verifyCmd: "echo ok",
+      enqueuedAt: ago(3000),
+    });
+    const younger = makeRequest({
+      id: "req-young",
+      branch: "feature/clean2",
+      verifyCmd: "echo ok",
+      enqueuedAt: ago(1000),
+    });
+    const state: FakeState = {
+      requests: [older, younger],
+      attempts: [],
+      lockHeld: false,
+      calls: [],
+      formingGroups: [{ id: "grp-mid", createdAt: ago(2000) }],
+    };
+    const deps = await groupDepsFor(state, root);
+
+    const outcome = await runBatchOnce(deps);
+
+    expect(outcome.kind).toBe("drained");
+    expect(older.status).toBe("landed");
+    // The single younger than the group waits for it.
+    expect(younger.status).toBe("queued");
+    expect(state.calls.filter((c) => c === "pickup").length).toBe(1);
+  }, 20_000);
+
+  it("FIFO: the group lane yields to an older queued single (no lock, no pickup)", async () => {
+    const root = path.join(tmpRoot, "wt-fifo-yield");
+    const state: FakeState = {
+      requests: [makeRequest({ id: "req-first", branch: "feature/clean", enqueuedAt: ago(3000) })],
+      attempts: [],
+      lockHeld: false,
+      calls: [],
+      formingGroups: [{ id: "grp-later", createdAt: ago(1000) }],
+      groupMembers: [makeRequest({ id: "gm-later", branch: "feature/clean" })],
+      openIncidents: [],
+    };
+    const deps = await groupDepsFor(state, root);
+
+    const outcome = await runGroupLaneOnce(deps);
+
+    expect(outcome.kind).toBe("no_group");
+    expect(state.calls).not.toContain("acquireLock");
+    expect(state.calls).not.toContain("getMergeGroup");
+  });
+
+  it("FIFO, the other order: an older group goes first and the batch starts nothing (singles are not starved: they are only younger)", async () => {
+    const root = path.join(tmpRoot, "wt-fifo-group-first");
+    const single = makeRequest({
+      id: "req-after",
+      branch: "feature/clean",
+      verifyCmd: "echo ok",
+      enqueuedAt: ago(1000),
+    });
+    const state: FakeState = {
+      requests: [single],
+      attempts: [],
+      lockHeld: false,
+      calls: [],
+      formingGroups: [{ id: "grp-first", createdAt: ago(3000) }],
+      groupMembers: [makeRequest({ id: "gm-first", branch: "feature/clean" })],
+      openIncidents: [],
+    };
+    const deps = await groupDepsFor(state, root);
+
+    // The group lane does not yield to a younger single: it takes the group.
+    await runGroupLaneOnce(deps).catch(() => undefined);
+    expect(state.calls).toContain("getMergeGroup");
+    // The batch lane leaves the younger single for after the group.
+    state.calls.length = 0;
+    const outcome = await runBatchOnce(deps);
+    expect(outcome.kind).toBe("idle");
+    expect(single.status).toBe("queued");
+    expect(state.calls).not.toContain("acquireLock");
+    // Once the group has left `forming`, the single is admitted (no starvation).
+    state.formingGroups = [];
+    const after = await runBatchOnce(deps);
+    expect(after.kind).toBe("drained");
+    expect(single.status).toBe("landed");
+  }, 20_000);
+
+  // ───────────────────────────────────────────────────────────────────
+  // A verify the machine queue never admitted (note 01M91QWVQV2QQAK13CV8E6PWH3):
+  // re-run in place on its own schedule, never a verdict on the tips.
+  // ───────────────────────────────────────────────────────────────────
 
   const notAdmittedResult = (logPath: string, exit = 76) => ({
     exitCode: exit,

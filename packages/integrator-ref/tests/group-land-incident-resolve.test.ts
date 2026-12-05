@@ -165,6 +165,10 @@ function makeFakePm(state: FakePm): PmClient {
     ): Promise<{ state: string; resource: string }> {
       return { state: "running", resource };
     },
+    // No single request queued: the group lane's FIFO gate never yields here.
+    async listMergeRequests(): Promise<unknown[]> {
+      return [];
+    },
     // ── group lifecycle ──
     async listMergeGroups(): Promise<unknown[]> {
       state.calls.push("listMergeGroups");
