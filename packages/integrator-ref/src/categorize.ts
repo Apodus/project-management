@@ -303,6 +303,22 @@ export function declaredVerdict(text: string): DeclaredVerdict | null {
   return { category, kind, reason: last[2].trim().slice(0, 500) };
 }
 
+/** A verify the machine queue never admitted (policy and line: not-admitted.ts). */
+const NOT_ADMITTED_REASON = /^phase machine-queue: not admitted, exit (75|76)\b/;
+
+/** The queue's exit code when this output says the verify was never admitted, else null. */
+export function notAdmittedExit(r: {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+}): number | null {
+  if (r.exitCode !== 75 && r.exitCode !== 76) return null;
+  const v = declaredVerdict(`${r.stdout}\n${r.stderr}`);
+  if (v?.kind !== "infra") return null;
+  const m = NOT_ADMITTED_REASON.exec(v.reason);
+  return m ? Number(m[1]) : null;
+}
+
 /**
  * Every `verify-flake-retry: ...` line a verifier printed: a row that failed only
  * in cases its ledger lists and was re-run once. The integrator surfaces them on
@@ -432,7 +448,7 @@ function inferFromSignatures(input: CategorizeInput): CategorizeResult {
 
 // ─── Verify retry disposition (phase 7.2 Step 8, design §10) ──────────────────
 
-export type VerifyDisposition = "transient" | "real";
+export type VerifyDisposition = "transient" | "real" | "not_admitted";
 
 /**
  * Classify a verify FAILURE as transient (retry the same member + same base) or
@@ -448,10 +464,18 @@ export function classifyVerifyFailure(r: {
   signal: string | null;
   timedOut: boolean;
   spawnError?: string;
+  stdout?: string;
+  stderr?: string;
 }): VerifyDisposition {
   if (r.timedOut) return "real"; // our own verify timeout = too slow = real
   if (r.spawnError) return "transient"; // child never ran
   if (r.exitCode === null && r.signal) return "transient"; // external signal-kill (not our timeout: timedOut handled above; not our abort: bailed before classification)
+  // the host's machine queue never started it (not-admitted.ts): its own retry policy
+  if (
+    notAdmittedExit({ exitCode: r.exitCode, stdout: r.stdout ?? "", stderr: r.stderr ?? "" }) !==
+    null
+  )
+    return "not_admitted";
   if (r.exitCode !== 0) return "real"; // verify ran and failed on its own
   return "real"; // defensive (not called on exit 0)
 }

@@ -545,7 +545,7 @@ ${v.stderr}`
       // timedOut:true IS a real fail → recorded.
       const v = await runReal();
       const real: "pass" | "fail" = PASS(v) ? "pass" : "fail";
-      if (real === "pass" || classifyVerifyFailure(v) !== "transient") {
+      if (real === "pass" || classifyVerifyFailure(v) === "real") {
         await cacheRecord(step.id, scSha, v, real);
       }
       return {
@@ -570,7 +570,7 @@ ${v.stderr}`
       await cacheEmitMismatch(step.id, scSha, hit.result, real);
     }
     // Record the REAL verdict (the shadow self-heal), same transient-guard.
-    if (real === "pass" || classifyVerifyFailure(v) !== "transient") {
+    if (real === "pass" || classifyVerifyFailure(v) === "real") {
       await cacheRecord(step.id, scSha, v, real);
     }
     // outcome is ALWAYS the REAL verdict in shadow — NEVER the cached one.

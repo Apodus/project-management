@@ -56,6 +56,11 @@ import {
   type RejectedTipLedger,
 } from "./rejected-tips.js";
 import { postFlakeRetries } from "./flake-retries.js";
+import {
+  NOT_ADMITTED_BACKOFF_MS,
+  notAdmittedExit,
+  notAdmittedRetryReason,
+} from "./not-admitted.js";
 
 const LOG_EXCERPT_CAP = 4096;
 
@@ -141,6 +146,11 @@ export interface Member {
    * treated as REAL (reject + suffix-invalidate).
    */
   retryCount: number;
+  /**
+   * Verify passes the machine queue never admitted, retried in place on their own
+   * schedule (not-admitted.ts); they do not count toward `retryCount`.
+   */
+  notAdmittedCount: number;
   /**
    * PHASE 7.5 (design §7.3): the per-step pipeline results from this member's
    * most recent verify pass, mapped to the wire VerifyStepResult[] shape. The
@@ -324,6 +334,11 @@ export interface BatchDeps {
    * ([1000, 5000, 15000] → 1s / 5s / 15s).
    */
   retryBackoffMs?: number[];
+  /**
+   * The not-admitted retry schedule (not-admitted.ts); its length is the retry
+   * count. Defaults to `NOT_ADMITTED_BACKOFF_MS` (1 / 3 / 10 min).
+   */
+  notAdmittedBackoffMs?: readonly number[];
   /**
    * PHASE 7.5 Step 5: the project's verify_steps DAG (design §2.1/§8.1). When
    * present AND non-empty, `runVerifyTask` runs the DAG via `runPipeline`
@@ -2184,6 +2199,7 @@ async function admitAndRebase(
     attemptId: null,
     predecessorChain: [],
     retryCount: 0,
+    notAdmittedCount: 0,
     steps: null,
     verify: null,
     abortedReason: null,
@@ -2601,6 +2617,7 @@ async function runVerifyTask(
     const verifyCommand = member.request.verifyCmd ?? deps.defaultVerifyCommand;
     const maxVerifyRetries = deps.maxVerifyRetries ?? DEFAULT_MAX_VERIFY_RETRIES;
     const schedule = deps.retryBackoffMs ?? VERIFY_RETRY_BACKOFF_MS;
+    const notAdmittedSchedule = deps.notAdmittedBackoffMs ?? NOT_ADMITTED_BACKOFF_MS;
     // The SAME batch tags the original startAttempt used (reconstructed here so a
     // retry's fresh attempt carries identical batch lineage — FIX C).
     const tags = {
@@ -2772,7 +2789,13 @@ async function runVerifyTask(
       // outranks the signal heuristic.
       const stalled = member.abortedReason === "output_stall";
       const disposition = stalled ? "real" : classifyVerifyFailure(verify);
-      if (disposition === "real" || member.retryCount >= maxVerifyRetries) {
+      const notAdmittedRetry =
+        disposition === "not_admitted" && member.notAdmittedCount < notAdmittedSchedule.length;
+      if (
+        disposition === "real" ||
+        (disposition === "not_admitted" && !notAdmittedRetry) ||
+        (disposition === "transient" && member.retryCount >= maxVerifyRetries)
+      ) {
         // Real failure, OR transient but the cap is reached → reject + suffix
         // invalidate (Step 6). The final failure is categorized normally for the
         // reject payload.
@@ -2805,25 +2828,42 @@ async function runVerifyTask(
         return;
       }
 
-      // Transient and under cap → retry IN PLACE: same speculative base, same
-      // worktree (the rebased tree is still checked out), NO re-rebase.
-      member.retryCount += 1;
+      // Transient (or not admitted) and under cap → retry IN PLACE: same
+      // speculative base, same worktree (the rebased tree is still checked out),
+      // NO re-rebase.
+      let backoffMs: number;
+      let failureReason: string;
+      if (notAdmittedRetry) {
+        member.notAdmittedCount += 1;
+        backoffMs = notAdmittedSchedule[member.notAdmittedCount - 1];
+        failureReason = notAdmittedRetryReason(
+          notAdmittedExit(verify) as number,
+          member.notAdmittedCount,
+          notAdmittedSchedule.length,
+          backoffMs,
+        );
+      } else {
+        member.retryCount += 1;
+        // member.retryCount is already incremented (1-based) above; index
+        // retryCount-1 → first retry waits schedule[0]=1s, etc. (design §10.2:
+        // 1s / 5s / 15s). Clamp to the last entry once we exceed the schedule.
+        backoffMs = schedule[member.retryCount - 1] ?? schedule[schedule.length - 1]; // 1s, 5s, 15s
+        failureReason = "transient verify failure; retrying";
+      }
       // Supersede the failed attempt. FIX A: "failed" (the complete endpoint enum
       // is [passed, failed, cancelled]; the design records the transient outcome).
       if (member.attemptId) {
         await deps.pmClient.completeAttempt(member.attemptId, {
           status: "failed",
           failureCategory: "other",
-          failureReason: "transient verify failure; retrying",
+          failureReason,
           steps: member.steps ?? undefined,
         });
       }
-      // member.retryCount is already incremented (1-based) above; index
-      // retryCount-1 → first retry waits schedule[0]=1s, etc. (design §10.2:
-      // 1s / 5s / 15s). Clamp to the last entry once we exceed the schedule.
-      const backoffMs = schedule[member.retryCount - 1] ?? schedule[schedule.length - 1]; // 1s, 5s, 15s
       deps.logger.warn?.(
-        `verify transient failure (retry ${member.retryCount}/${maxVerifyRetries}) for ${member.request.id}; backing off ${backoffMs}ms`,
+        notAdmittedRetry
+          ? `verify not admitted by the machine queue (retry ${member.notAdmittedCount}/${notAdmittedSchedule.length}) for ${member.request.id}; backing off ${backoffMs}ms`
+          : `verify transient failure (retry ${member.retryCount}/${maxVerifyRetries}) for ${member.request.id}; backing off ${backoffMs}ms`,
       );
       // Re-check BEFORE sleep: a suffix invalidation may already have fired.
       if (member.state !== "verifying") return;
@@ -3077,6 +3117,7 @@ export async function runGroupLaneOnce(deps: RunBatchLoopDeps): Promise<RunGroup
         verifyTimeoutSec: deps.verifyTimeoutSec,
         verifySuccessSentinel: deps.verifySuccessSentinel,
         hostSlots: deps.hostSlots,
+        notAdmittedBackoffMs: deps.notAdmittedBackoffMs,
         // Campaign 2026-08-15 §S1: the same two kill-seam knobs the single-repo
         // lane reads. One setting per project drives both lanes — an operator
         // configuring `verify_cancel_poll_sec` should not have to know whether a
